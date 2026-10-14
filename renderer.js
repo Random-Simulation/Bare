@@ -8,6 +8,7 @@ import { clearPermissionToasts } from './permission-toast.js';
 import { initHistoryModal } from './history-modal.js';
 import { handleNewSession, handleTempSession, loadHistoryIntoState } from './session-manager.js';
 import { addCopyButtons } from './utils.js';
+import { cancelAllTools } from './tool-invoke.js';
 
 marked.setOptions({ gfm: true, breaks: false });
 
@@ -118,6 +119,10 @@ function requestStop() {
   stopBtn.classList.remove('visible');
   interruptBtn.classList.remove('visible');
   clearPermissionToasts(); // dismiss any pending permission toasts
+  // Stop means "stop everything", not just "stop the stream": aborting below
+  // cancels the tool launched with this same signal, and this sweep catches
+  // any call still in flight from an abandoned turn (bash kills its children).
+  cancelAllTools();
   if (window.__currentAbort) {
     window.__currentAbort.abort();
     window.__currentAbort = null;

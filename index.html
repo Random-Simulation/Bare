@@ -185,6 +185,9 @@ body { background: var(--bg); color: var(--text); }
 <script src="toast.js"></script>
 <script src="ctx-bar.js"></script>
 <script src="./node_modules/marked/lib/marked.umd.js"></script>
+<!-- DOMPurify must load before renderer.js: all model/websearch output is
+     sanitised with it before reaching innerHTML (see sanitizer.js). -->
+<script src="./node_modules/dompurify/dist/purify.min.js"></script>
 <link rel="stylesheet" href="./node_modules/katex/dist/katex.min.css">
 <script src="./node_modules/katex/dist/katex.min.js"></script>
 <script src="./node_modules/katex/dist/contrib/auto-render.min.js"></script>

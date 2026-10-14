@@ -5,7 +5,7 @@ A super minimal agentic desktop harness. Connects to a local LLM and autonomousl
 ## What it does
 
 - **Agentic loop** — autonomous agent with tool calls, auto-retry on crash
-- **Built-in tools** — `read`, `write`, `edit`, `bash`, `websearch`, `finish_task`
+- **Built-in tools** — `read`, `grep`, `write`, `edit`, `bash`, `websearch`, `finish_task`
 - **Plugin system** — drop a `.js` file into `plugins/` to add any tool (auto-reloads)
 - **Context management** — live context bar (llama.cpp only), auto-truncation at 85%
 - **Safety** — workdir restriction, read-only mode, per-tool permission prompts

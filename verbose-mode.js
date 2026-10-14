@@ -15,6 +15,10 @@ import {
 	createThinkBlock,
 	renderLazyContent,
 } from './ui-blocks.js';
+import {
+	grepPartsFromArgs,
+	completeGrepBlock,
+} from './grep-display.js';
 import { capitalise, escHtml, renderMarkdownTo, addCopyButtons } from './utils.js';
 
 /* ------------------------------------------------------------------ */
@@ -270,6 +274,13 @@ function createToolBlockFromLog(evt) {
 		case 'bash': {
 			const block = createGenericToolBlock('bash', 'Running...');
 			completeGenericToolBlock(block, isOk, evt.result, evt.args?.command);
+			restoreGenericOpen(block, evt);
+			return block.el;
+		}
+
+		case 'grep': {
+			const block = createGenericToolBlock('grep', 'Grep...');
+			completeGrepBlock(block, grepPartsFromArgs(evt.args), isOk ? evt.result : null, evt.error);
 			restoreGenericOpen(block, evt);
 			return block.el;
 		}

@@ -2,6 +2,8 @@
 /* Pure utility functions — no DOM, no side effects                   */
 /* ------------------------------------------------------------------ */
 
+import { sanitizeHtml, sanitizeSavedChat } from './sanitizer.js';
+
 /* ------------------------------------------------------------------ */
 /* Markdown + KaTeX rendering                                         */
 /* ------------------------------------------------------------------ */
@@ -15,7 +17,11 @@
  * live token updates.
  */
 export function renderMarkdownTo(el, src) {
-	el.innerHTML = marked.parse(src);
+	// marked passes raw HTML through, and `src` originates from the model
+	// (which can be prompt-injected by websearch/file content). Sanitise on
+	// the way into innerHTML or the markup executes with renderer privileges,
+	// which expose tool:execute (file write + shell). See sanitizer.js.
+	el.innerHTML = sanitizeHtml(marked.parse(src));
 
 	// ── KaTeX math rendering ──
 	if (typeof window.renderMathInElement === 'function') {
@@ -228,19 +234,21 @@ export function buildAssistantContent(text, thinkText) {
 /** Truncate tool output to fit context window, keeping start + end lines */
 export function truncateToolOutput(content, isRead = false) {
 	if (typeof content !== 'string') return content;
-	const MAX_CHARS = isRead ? 500000 : 10000; // [TEST] raised read cap 100k->500k to test large-image truncation; revert to 100000 after confirming
-	const KEEP_START = isRead ? 1000 : 100;
-	const KEEP_END = isRead ? 1000 : 100;
+	// Read budget ~125k tokens (≈500k chars at ~4 chars/token). Non-read tools
+	// (bash/grep) get a smaller cap so a stray command can't flood context.
+	const MAX_CHARS = isRead ? 500000 : 40000;
+	const KEEP_START = isRead ? 1000 : 150;
+	const KEEP_END = isRead ? 1000 : 150;
 
 	if (content.length > MAX_CHARS) {
 		const lines = content.split('\n');
 		const skipped = lines.length - KEEP_START - KEEP_END;
 		if (skipped > 0) {
 			content = lines.slice(0, KEEP_START).join('\n')
-				+ `\n\n... [${skipped} lines truncated] ...\n\n`
+				+ `\n\n... [${skipped} line(s) omitted from the middle — re-read with offset=${KEEP_START + 1} to continue] ...\n\n`
 				+ lines.slice(-KEEP_END).join('\n');
 		} else {
-			content = content.slice(0, MAX_CHARS) + '\n... [Output truncated]';
+			content = content.slice(0, MAX_CHARS) + '\n... [Output truncated — re-read with offset/limit to page through]';
 		}
 	}
 	return content;
@@ -296,19 +304,22 @@ export function extractPartialArray(e, key) {
 	return items;
 }
 
-/** Strip control chars and truncate excessively long lines */
+/** Strip control chars and truncate excessively long lines.
+ *  MAX_LINE_LEN is set so a single line is only ever clipped when it would
+ *  blow past the whole read budget (~50k tokens / 200k chars) on its own —
+ *  i.e. minified bundles / base64 blobs, never normal source or HTML. */
 export function sanitizeToolOutput(text) {
 	if (typeof text !== 'string') return text;
 
-	let sanitized = text.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]/g, '');
+	const sanitized = text.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]/g, '');
 
-	const MAX_LINE_LEN = 1000;
+	const MAX_LINE_LEN = 200000;
 	const lines = sanitized.split('\n');
 	for (let i = 0; i < lines.length; i++) {
 		// Don't truncate __IMAGE__ marker lines — they contain base64 data
 		if (lines[i].startsWith('__IMAGE__|')) continue;
 		if (lines[i].length > MAX_LINE_LEN) {
-			lines[i] = lines[i].substring(0, MAX_LINE_LEN) + '... [line truncated]';
+			lines[i] = lines[i].substring(0, MAX_LINE_LEN) + '... [line truncated — single line exceeds the read budget; use grep to inspect it]';
 		}
 	}
 	return lines.join('\n');
@@ -379,7 +390,11 @@ export async function restoreSession(history, chat) {
 	history.length = 0;
 	for (const msg of data.history) history.push(msg);
 
-	if (data.chatHtml) chat.innerHTML = data.chatHtml;
+	// Second, independent sanitisation gate: this HTML came off disk, so a
+	// stored payload may already be in the file (written by an older build,
+	// or a hand-edited / imported session). Restoring it raw made the XSS
+	// persistent across restarts.
+	if (data.chatHtml) chat.innerHTML = sanitizeSavedChat(data.chatHtml);
 
 	// Restore event log
 	if (data.eventLog && data.eventLog.length > 0) {

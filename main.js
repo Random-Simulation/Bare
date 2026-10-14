@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, nativeTheme, session } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, nativeTheme, session, shell } = require("electron");
 const path = require("path");
 const fs = require("fs");
 const pluginLoader = require("./plugin-loader");
@@ -219,10 +219,42 @@ pluginLoader.watchPlugins(() => {
 }); // async, fire-and-forget
 
 // ============================================================================
+// Cancellable tool execution
+// ============================================================================
+
+/**
+ * In-flight tool calls: callId -> { ctrl: AbortController, toolName }.
+ *
+ * Before this, pressing Stop only aborted the HTTP stream - a tool that was
+ * already running (npm install, a dev server, a huge grep) kept the loop
+ * waiting and could not be interrupted at all.
+ *
+ * The renderer passes a callId with every execution and calls tool:cancel
+ * with it, which aborts this controller. Plugins receive it as ctx.signal and
+ * are free to ignore it (all existing ones did until bash opted in), so this
+ * stays backwards compatible with third-party tools. Tools that never opt in
+ * are at least abandoned by the renderer, so Stop still returns control.
+ */
+const runningTools = new Map();
+
+/** Abort one call (callId), or every call when callId is omitted. */
+function cancelRunningTools(callId) {
+	const ids = callId === undefined ? [...runningTools.keys()] : [callId];
+	let cancelled = 0;
+	for (const id of ids) {
+		const entry = runningTools.get(id);
+		if (!entry) continue;
+		try { entry.ctrl.abort(new Error('Cancelled by user')); } catch { /* already aborted */ }
+		cancelled++;
+	}
+	return cancelled;
+}
+
+// ============================================================================
 // IPC handlers
 // ============================================================================
 
-ipcMain.handle("tool:execute", async (_event, toolName, args) => {
+ipcMain.handle("tool:execute", async (_event, toolName, args, callId) => {
 	const plugins = pluginLoader.getPlugins();
 	const plugin = plugins.get(toolName);
 	if (!plugin) throw new Error(`Unknown tool: ${toolName}`);
@@ -232,7 +264,26 @@ ipcMain.handle("tool:execute", async (_event, toolName, args) => {
 	const blocked = validateToolExecution(toolName, args, settings, workDir);
 	if (blocked) throw new Error(blocked);
 
-	return plugin.execute(args, { workDir, settingsFile, templatePath: getTemplatePath(), userDataDir });
+	const ctrl = new AbortController();
+	if (callId) runningTools.set(callId, { ctrl, toolName });
+
+	try {
+		return await plugin.execute(args, {
+			workDir,
+			settingsFile,
+			templatePath: getTemplatePath(),
+			userDataDir,
+			signal: ctrl.signal,   // long-running tools may observe this and stop
+		});
+	} finally {
+		if (callId) runningTools.delete(callId);
+	}
+});
+
+// Cancel a running tool call. Safe to call for a call that already finished
+// (returns 0). Pass no callId to cancel everything that is running.
+ipcMain.handle("tool:cancel", async (_event, callId) => {
+	return cancelRunningTools(callId);
 });
 
 ipcMain.handle("tools:get-schemas", async () => {
@@ -468,6 +519,41 @@ app.whenReady().then(() => {
 	// can set data-theme synchronously before the first paint.
 	const indexPath = path.join(RESOURCES, "index.html");
 	const themedUrl = `file://${indexPath}?theme=${savedTheme}`;
+
+	// ── Navigation hardening (defence in depth) ─────────────────────────────
+	// This window's preload exposes tool:execute, which writes files and runs
+	// shell commands. Whoever owns this window's document therefore owns that
+	// bridge - and a top-level navigation keeps the same webContents (and so
+	// the same preload). Before this, a link in model output was one click
+	// away from handing a remote page that bridge.
+	//
+	// Only our own document may load here. Everything else is cancelled;
+	// http(s) is handed to the real browser, which has no bridge and no file
+	// system access. window.open is denied outright for the same reason
+	// (Electron would otherwise create a new window carrying the preload).
+	const normPath = (s) => path.normalize(String(s).replace(/\//g, '\\')).toLowerCase();
+	const localPathOf = (url) => {
+		const raw = String(url).replace(/^file:\/\/(localhost)?/i, '').split(/[?#]/)[0];
+		try { return decodeURIComponent(raw); } catch { return raw; }
+	};
+	const isOwnDocument = (url) =>
+		typeof url === 'string'
+		&& /^file:/i.test(url)
+		&& normPath(localPathOf(url)) === normPath(indexPath);
+
+	win.webContents.on("will-navigate", (event, url) => {
+		if (isOwnDocument(url)) return; // app load, reload, theme re-load
+		event.preventDefault();
+		if (/^https?:\/\//i.test(url)) shell.openExternal(url).catch(() => {});
+		console.warn('[security] blocked navigation to', String(url).slice(0, 300));
+	});
+
+	win.webContents.setWindowOpenHandler(({ url }) => {
+		if (/^https?:\/\//i.test(url)) shell.openExternal(url).catch(() => {});
+		else console.warn('[security] blocked window.open to', String(url).slice(0, 300));
+		return { action: "deny" };
+	});
+
 	win.loadURL(themedUrl);
 
 	win.webContents.on("before-input-event", (_event, { key }) => {
@@ -496,5 +582,10 @@ app.whenReady().then(() => {
 	});
 });
 
-app.on("will-quit", () => { titleGen.shutdown(); });
+app.on("will-quit", () => {
+	// bash spawns detached on POSIX so it can kill the whole process group;
+	// that also means children outlive us unless we stop them here.
+	cancelRunningTools();
+	titleGen.shutdown();
+});
 app.on("window-all-closed", () => app.quit());

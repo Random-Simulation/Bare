@@ -5,6 +5,7 @@
 import { applyTheme } from './settings.js';
 import { loadHistory } from './history-store.js';
 import { resetTruncationState } from './context-truncation.js';
+import { sanitizeSavedChat } from './sanitizer.js';
 
 /**
  * Reset all session state and clear the chat DOM.
@@ -62,7 +63,9 @@ export function loadHistoryIntoState(data) {
 		// Imported statically below via renderChatFromLog export chain
 		renderFromLog();
 	} else if (data.chatHtml) {
-		chat.innerHTML = data.chatHtml;
+		// Restoring saved markup straight into the DOM would re-execute any
+		// payload stored there by an older build; sanitise on the way in.
+		chat.innerHTML = sanitizeSavedChat(data.chatHtml);
 		// Re-attach copy buttons on restored assistant messages
 		for (const div of chat.querySelectorAll('.msg.ai')) {
 			try { addCopyButtonsStatic(div); } catch { /* best effort */ }

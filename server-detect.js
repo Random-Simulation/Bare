@@ -88,6 +88,10 @@ export async function detectServerAndApply(host = DEFAULT_HOST) {
 		const found = results.filter(r => r !== null);
 		if (found.length === 0) return; // nothing detected
 
+		// Honour an explicit custom host/port choice: never auto-switch a
+		// deliberate "custom" server away to an auto-detected llamacpp/ollama/vllm.
+		if (savedType === 'custom') return;
+
 		// Decide which server to use:
 		// 1. If saved serverType matches one of the detected servers, prefer it
 		// 2. Otherwise, use the priority-ordered first match

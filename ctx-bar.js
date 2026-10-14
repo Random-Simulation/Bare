@@ -13,6 +13,7 @@ window.__ctxSessionReset = false;
 /** Force the context bar to show 0% until resumed. */
 window.resetContextBar = () => {
 	window.__ctxSessionReset = true;
+	window.__ctxLastUsed = 0;
 	clearWarning();
 };
 /** Resume normal polling display. */
@@ -27,6 +28,9 @@ function clearWarning() {
 	if (_ctxToast) { _ctxToast.remove(); _ctxToast = null; }
 }
 
+// Cached token usage for Strata's idle state (KV persists between requests).
+window.__ctxLastUsed = 0;
+
 // Set the flag immediately so the first poll shows 0%.
 window.resetContextBar();
 
@@ -40,32 +44,83 @@ function getPinnedSlotId() {
 	return Number.isInteger(n) && n >= 0 ? n : null;
 }
 
+// Build the server URL from window.__settings, mirroring getApiUrl() in
+// utils.js. The context bar previously used electron.getApiUrl() (from
+// preload.cjs), which is hardcoded to http://127.0.0.1:8080 and never
+// reflects the user's Settings host/port — so a custom port (e.g. 8090)
+// silently broke polling. Reading settings per-poll keeps the bar in sync
+// with chat requests and live setting changes.
+function ctxApiUrl() {
+	const host = (window.__settings && window.__settings.serverHost) || '127.0.0.1';
+	const port = (window.__settings && window.__settings.serverPort) || '8080';
+	return `http://${host}:${port}`;
+}
+
 async function pollContext() {
 	if (!isCtxAvailable()) return;
 	try {
-		const res = await fetch(electron.getApiUrl() + "/slots", { cache: "no-store" });
+		const res = await fetch(ctxApiUrl() + "/slots", { cache: "no-store" });
 		if (!res.ok) return;
 		const allSlots = await res.json();
 
 		const pinned = getPinnedSlotId();
-		const slots = pinned !== null
+		let slots = pinned !== null
 			? allSlots.filter((s) => s.id === pinned)
 			: allSlots;
+		// If a pinned slot is set but not present on this server (stale
+		// slotId in the config, or the server was reconfigured to fewer
+		// slots), fall back to aggregating all slots instead of silently
+		// dropping the update — otherwise the bar would never shade.
+		if (slots.length === 0) slots = allSlots;
 		if (slots.length === 0) return;
 
-		// Pooled (kvunified) server: usage spans all slots, but capacity
-		// (n_ctx) is the shared pool — count it once, not per slot.
+		// Detect Strata-style /slots: has n_ctx but no per-slot token fields.
+		// llamacpp always includes n_prompt_tokens/n_predicted (even at 0);
+		// Strata omits these fields entirely.
+		const hasTokenData = allSlots.some(s =>
+			'n_prompt_tokens' in s || 'n_predicted' in s ||
+			'n_decoded' in s || 'next_token' in s);
+
 		let used = 0;
 		let max = 0;
 
-		for (const slot of slots) {
-			const decodedTokens = slot.next_token?.[0]?.n_decoded ?? slot.n_decoded ?? slot.n_predicted ?? 0;
-			used += (slot.n_prompt_tokens || 0) + decodedTokens;
-			max = Math.max(max, slot.n_ctx || 0);
+		if (hasTokenData) {
+			// Standard llamacpp path: token counts are in the slot objects.
+			for (const slot of slots) {
+				const decodedTokens = slot.next_token?.[0]?.n_decoded ?? slot.n_decoded ?? slot.n_predicted ?? 0;
+				used += (slot.n_prompt_tokens || 0) + decodedTokens;
+				max = Math.max(max, slot.n_ctx || 0);
+			}
+		} else {
+			// Strata path: max context from /slots, token usage from /status.
+			for (const slot of slots) {
+				max = Math.max(max, slot.n_ctx || 0);
+			}
+			if (max === 0) return;
+			const statusRes = await fetch(ctxApiUrl() + "/status", { cache: "no-store" });
+			if (statusRes.ok) {
+				const st = await statusRes.json();
+				if (st.busy) {
+					used = (st.prompt_tokens || 0) + (st.generated || 0);
+					window.__ctxLastUsed = used;
+				} else {
+					// Idle: Strata's KV cache persists between requests for
+					// conversation reuse — use the last known value.
+					used = window.__ctxLastUsed || 0;
+				}
+			}
 		}
 		if (max === 0) return;
 
-		const pct = Math.min((used / max) * 100, 100);
+		// Per-instance token cap: when bare.json sets contextTokenLimit, remap
+		// usage so the bar — and the 85% warning + 85% auto-truncation that
+		// key off __currentCtxPct — operate relative to the cap instead of the
+		// server's full n_ctx. Absent → default behavior unchanged.
+		const rawPct = (used / max) * 100;
+		const cap = Number(window.__settings?.contextTokenLimit);
+		const pct = (Number.isFinite(cap) && cap > 0)
+			? Math.min((used / cap) * 100, 100)
+			: Math.min(rawPct, 100);
 
 		const displayPct = window.__ctxSessionReset ? 0 : pct;
 		window.__currentCtxPct = displayPct;

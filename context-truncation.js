@@ -12,20 +12,17 @@
  * Pass 2+ (context > threshold again):
  *   a) HEAD stays untouched (fixed forever)
  *   b) the old TAIL is promoted to SKELETON (thinking stripped, tool
- *      results stubbed) on EVERY pass
- *   c) on every TRUNC_WIPE_EVERY-th pass the whole SKELETON is ALSO
- *      elided: deleted and replaced by a single "--- N messages elided
- *      ---" marker (absorbing any previous marker). Between wipes the
- *      skeleton grows — stubs accumulate, so historic content stays at
- *      stub fidelity a few passes longer instead of vanishing.
- *   d) everything appended since the last pass becomes the new TAIL and
+ *      results stubbed) — the skeleton grows (stubs accumulate)
+ *   c) everything appended since the last pass becomes the new TAIL and
  *      is kept exactly as-is
+ *   d) on the HANDOFF_AT_PASS-th advance pass the whole history is
+ *      replaced by a handoff message written by the agent (tools-free
+ *      request). The zones reset and the progression starts over.
  *
- * Wipe rhythm: the in-memory skeletonAge counter tracks advance passes
- * since the last wipe (the initial split counts as one). On a session
- * load the counter is reset to 0, so the first truncation after a
- * reload always preserves (grows) rather than wipes. Forced re-passes
- * (overflow retries) always collapse the zone and reset the counter.
+ * No skeleton elision: the skeleton zone only grows between passes.
+ * The handoff pass clears everything. Forced re-passes (overflow
+ * retries) still collapse the zone to free space without touching the
+ * live tail.
  *
  * LIVE-TOOL INVARIANT: messages appended after the last pass (the live
  * turn and its tool results) always land in the new tail and are NEVER
@@ -57,6 +54,7 @@ let _state = {
 	tailStart: 0,   // messages [tailStart, n) are TAIL (full)
 	lastPassN: 0,   // history length at the time of the last pass
 	skeletonAge: 0,  // advance passes since the last skeleton wipe
+	_totalPasses: 0, // total advance passes since the last reset (handoff)
 };
 
 /**
@@ -77,6 +75,7 @@ export function resetTruncationState(history) {
 		tailStart: 0,
 		lastPassN: history ? history.length : 0,
 		skeletonAge: 0,
+		_totalPasses: 0,
 	};
 
 	if (!history || history.length === 0) return;
@@ -161,10 +160,10 @@ function getMessageGroups(history, start, end) {
 /**
  * Elide the marked skeleton zone: delete the contiguous run of marked
  * messages at [headEnd, ...) and insert a single marker in their place.
- * If the zone already begins with a marker (from an earlier wipe — or
- * one holding only stubs after a skipped wipe), its elided count is
+ * If the zone already begins with a marker, its elided count is
  * absorbed so the history always holds exactly one marker.
- * This IS the wipe step, so it resets the skeletonAge counter.
+ * Only called from forcedRepass (overflow retries) — the normal
+ * advance pass no longer elides; the handoff pass clears everything.
  *
  * Only the marked run is removed (clamped to tailStart). After a reload
  * (resetTruncationState) the tail anchor can lie beyond the marked zone;
@@ -245,11 +244,12 @@ function doInitialSplit(history) {
 	// The freshly stubbed skeleton counts as one pass since wipe, so the
 	// second truncation overall is the first one that may wipe.
 	_state.skeletonAge = 1;
+	_state._totalPasses = 1;
 
 	console.log(
-		`[TRUNC] Pass 1: split at n=${n}. Head: [0,${headEnd}), Skeleton: [${headEnd},${tailStart}), Tail: [${tailStart},${n}), age: 1`
+		`[TRUNC] Pass 1: split at n=${n}. Head: [0,${headEnd}), Skeleton: [${headEnd},${tailStart}), Tail: [${tailStart},${n}), age: 1, total: 1`
 	);
-	return true;
+	return 'stub';
 }
 
 /* ------------------------------------------------------------------ */
@@ -258,49 +258,42 @@ function doInitialSplit(history) {
 
 /**
  * Normal pass: new messages have arrived since the last pass.
- *   b) old tail     -> promoted to skeleton (stubbed in place) — always
- *   c) skeleton     -> elided to the single marker, but only on every
- *      TRUNC_WIPE_EVERY-th pass; otherwise it grows (stubs accumulate)
- *   d) new messages -> new tail, kept exactly as-is (live-turn safe)
+ *   b) old tail     -> promoted to skeleton (stubbed in place)
+ *   c) new messages -> new tail, kept exactly as-is (live-turn safe)
+ *
+ * The skeleton grows (stubs accumulate) — no elision. The handoff pass
+ * clears everything and resets the zones.
  */
-function advanceZones(history) {
-	const wipeEvery = window.BARE.TRUNC_WIPE_EVERY;
-	const wipe = _state.skeletonAge + 1 >= wipeEvery;
-	_state.skeletonAge++;
+function advanceZones(history, skipHandoff = false) {
+	_state._totalPasses++;
 
-	if (wipe) {
-		// Wipe pass: collapse the whole skeleton (marker + stubs) into the
-		// single elide marker, then promote the old tail behind it.
-		// Old tail = [tailStart, lastPassN); everything from lastPassN
-		// onward (appended since) is the new tail and stays untouched.
-		const oldTailLen = _state.lastPassN - _state.tailStart;
-
-		elideZone(history); // also resets _state.skeletonAge
-
-		const stubStart = _state.headEnd + 1;
-		const stubEnd = stubStart + oldTailLen;
-		for (let i = stubStart; i < stubEnd; i++) {
-			summarizeInPlace(history[i]);
-		}
-
-		_state.tailStart = stubEnd;
-	} else {
-		// Grow pass: leave the existing skeleton (marker + earlier stubs)
-		// untouched; just stub the old tail onto it.
-		const oldTailStart = _state.tailStart;
-		for (let i = oldTailStart; i < _state.lastPassN; i++) {
-			summarizeInPlace(history[i]);
-		}
-
-		_state.tailStart = _state.lastPassN;
+	// Handoff check: if this is the Nth advance pass, signal a handoff
+	// instead of performing a stub. The history is NOT mutated —
+	// the caller is responsible for performing the handoff sequence
+	// (tools-free request, clear history, restart with fresh context).
+	// Skipped when skipHandoff is true (e.g. forced re-passes / overflow
+	// retries) because those need to free space, not hand off.
+	const handoffAt = window.BARE.HANDOFF_AT_PASS;
+	if (!skipHandoff && handoffAt > 0 && _state._totalPasses >= handoffAt) {
+		console.log(`[TRUNC] Handoff triggered at pass ${_state._totalPasses} (threshold: ${handoffAt}). No mutation — caller must perform handoff.`);
+		return 'handoff';
 	}
+
+	// Grow pass: leave the existing skeleton (marker + earlier stubs)
+	// untouched; just stub the old tail onto it.
+	_state.skeletonAge++;
+	const oldTailStart = _state.tailStart;
+	for (let i = oldTailStart; i < _state.lastPassN; i++) {
+		summarizeInPlace(history[i]);
+	}
+	_state.tailStart = _state.lastPassN;
 
 	_state.lastPassN = history.length;
 
 	console.log(
-		`[TRUNC] ${wipe ? 'Wipe' : 'Grow'} (age ${_state.skeletonAge}/${wipeEvery}): Head: [0,${_state.headEnd}), Skeleton: [${_state.headEnd},${_state.tailStart}), Tail: [${_state.tailStart},${history.length})`
+		`[TRUNC] Grow (age ${_state.skeletonAge}, total ${_state._totalPasses}): Head: [0,${_state.headEnd}), Skeleton: [${_state.headEnd},${_state.tailStart}), Tail: [${_state.tailStart},${history.length})`
 	);
-	return true;
+	return 'stub';
 }
 
 /**
@@ -318,7 +311,7 @@ function forcedRepass(history) {
 		elideZone(history);
 		_state.lastPassN = history.length;
 		console.log(`[TRUNC] Forced re-pass: elided skeleton -> marker. Tail untouched: [${_state.tailStart},${history.length})`);
-		return true;
+		return 'stub';
 	}
 
 	// The zone is the bare marker. Last resort: stub the tail itself,
@@ -335,7 +328,7 @@ function forcedRepass(history) {
 	_state.tailStart = liveStart;
 	_state.lastPassN = history.length;
 	console.log(`[TRUNC] Forced re-pass (last resort): stubbed tail up to live turn. Tail: [${_state.tailStart},${history.length})`);
-	return true;
+	return 'stub';
 }
 
 /* ------------------------------------------------------------------ */
@@ -348,9 +341,13 @@ function forcedRepass(history) {
  * @param {Array} history - The message history array (mutated in-place)
  * @param {number} ctxPct - Current context usage percentage
  * @param {boolean} force - If true, perform a pass regardless of threshold
- * @returns {boolean} true if any truncation was performed
+ * @param {boolean} skipHandoff - If true, skip the handoff check and always
+ *   perform a stub pass (used by overflow retries and handoff fallbacks)
+ * @returns {false|'stub'|'handoff'} false = no truncation, 'stub' = a
+ *   stub/wipe pass was performed, 'handoff' = handoff is needed and the
+ *   caller must perform the handoff sequence (history NOT mutated)
  */
-export function truncateContextIfNeeded(history, ctxPct, force = false) {
+export function truncateContextIfNeeded(history, ctxPct, force = false, skipHandoff = false) {
 	const threshold = window.BARE.AUTO_TRUNCATE_THRESHOLD;
 
 	if (!force && ctxPct <= threshold) return false;
@@ -365,7 +362,7 @@ export function truncateContextIfNeeded(history, ctxPct, force = false) {
 	// since the last pass, this is a forced re-pass — elide the skeleton
 	// only, never the live tail.
 	if (history.length > _state.lastPassN) {
-		return advanceZones(history);
+		return advanceZones(history, skipHandoff);
 	}
 	return forcedRepass(history);
 }

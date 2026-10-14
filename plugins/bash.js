@@ -65,6 +65,28 @@ function prepareSpawn(command) {
 	return { kind: 'ps1', command: out, cwd };
 }
 
+/**
+ * Kill a child and everything it spawned.
+ *
+ * proc.kill() only signals the shell itself, so on Windows a command like
+ * `cmd /c npm install` survives with its node.exe children still writing
+ * into the (now unread) pipes and holding the port. taskkill /T walks the
+ * tree. On POSIX the child is spawned detached so it owns a process group
+ * and the negative pid signals that whole group.
+ */
+function killTree(proc) {
+	if (!proc || proc.pid == null || (proc.exitCode !== null || proc.signalCode !== null)) return;
+	try {
+		if (process.platform === 'win32') {
+			childProcess.spawn('taskkill', ['/pid', String(proc.pid), '/T', '/F'],
+				{ windowsHide: true, stdio: 'ignore' });
+		} else {
+			try { process.kill(-proc.pid, 'SIGKILL'); }
+			catch { proc.kill('SIGKILL'); }
+		}
+	} catch { /* already gone */ }
+}
+
 module.exports = {
 	name: "bash",
 	schema: {
@@ -84,7 +106,9 @@ module.exports = {
 	},
 	execute: async (args, ctx) => {
 		return new Promise((resolve) => {
-			const timeout = args.timeout ? parseInt(args.timeout) * 1000 : DEFAULT_BASH_TIMEOUT_MS;
+			const rawTimeout = Number(args.timeout);
+			const timeout = (Number.isFinite(rawTimeout) && rawTimeout > 0)
+				? rawTimeout * 1000 : DEFAULT_BASH_TIMEOUT_MS;
 			const plan = prepareSpawn(args.command);
 
 			let proc, tmpFile = null;
@@ -93,9 +117,11 @@ module.exports = {
 				fs.writeFileSync(tmpFile, plan.command.replace(/\n/g, '\r\n'), { encoding: 'utf8' });
 				proc = childProcess.spawn('powershell.exe',
 					['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', tmpFile],
-					{ cwd: plan.cwd || ctx.workDir });
+					{ cwd: plan.cwd || ctx.workDir, detached: process.platform !== 'win32' });
 			} else {
-				proc = childProcess.spawn(plan.command, { cwd: ctx.workDir, shell: SHELL });
+				proc = childProcess.spawn(plan.command, {
+					cwd: ctx.workDir, shell: SHELL, detached: process.platform !== 'win32',
+				});
 			}
 
 			const cleanup = () => { if (tmpFile) { try { fs.unlinkSync(tmpFile); } catch { /* ignore */ } } };
@@ -116,14 +142,30 @@ module.exports = {
 				if (resolved) return;
 				resolved = true;
 				clearTimeout(timer);
+				if (signal) signal.removeEventListener('abort', onAbort);
 				cleanup();
 				resolve(value);
 			};
 
+			// Cooperative cancellation: the main process aborts ctx.signal when
+			// the user presses Stop (or steers mid-turn). Partial output collected
+			// so far is kept - it is often the clue to why it hung.
+			const signal = ctx && ctx.signal && typeof ctx.signal.addEventListener === 'function'
+				? ctx.signal : null;
+			const onAbort = () => {
+				killTree(proc);
+				finish(formatResult('[cancelled by user]'));
+			};
+
 			const timer = setTimeout(() => {
-				proc.kill('SIGTERM');
+				killTree(proc);
 				finish(formatResult(`[timeout after ${timeout / 1000}s]`));
 			}, timeout);
+
+			if (signal) {
+				if (signal.aborted) { onAbort(); return; }   // stopped before we began
+				signal.addEventListener('abort', onAbort, { once: true });
+			}
 
 			proc.stdout.on('data', (data) => { stdout += data.toString().replace(/\r\n/g, '\n'); });
 			proc.stderr.on('data', (data) => { stderr += data.toString().replace(/\r\n/g, '\n'); });

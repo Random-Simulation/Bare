@@ -77,8 +77,19 @@ module.exports = {
 				continue;
 			}
 
-			// Exactly one match — safe to apply
-			content = content.replace(oldText, newText);
+			// Exactly one match — safe to apply.
+			//
+			// Applied by index rather than with String.replace(oldText, newText):
+			// replace() assigns special meaning to dollar-sequences in the
+			// replacement string (doubled-dollar, dollar-ampersand,
+			// dollar-backtick, dollar-single-quote), so replacement text
+			// containing them was silently rewritten instead of being inserted
+			// verbatim — a doubled-dollar became a single one, dollar-ampersand
+			// expanded to a copy of oldText, and dollar-backtick injected the
+			// entire preceding file content. Slice concatenation has no pattern
+			// syntax, so the agent's text is always written exactly as given.
+			const at = matches[0];
+			content = content.slice(0, at) + newText + content.slice(at + oldText.length);
 			applied.push(edit);
 		}
 

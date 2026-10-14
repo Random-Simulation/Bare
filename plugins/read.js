@@ -12,7 +12,11 @@ const IMAGE_MIME_MAP = {
 	".tiff": "image/tiff",
 	".tif": "image/tiff",
 };
-const DEFAULT_READ_LIMIT = 2_000;
+// Read the whole file by default: most real source/HTML files (up to the
+// ~125k-token / ~500k-char budget enforced downstream) fit in one call. The
+// char cap in truncateToolOutput + this line cap are the only guardrails, and
+// both emit an honest footer telling the agent how to page with offset/limit.
+const DEFAULT_READ_LIMIT = 20_000;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -127,6 +131,16 @@ module.exports = {
 		const offset = args.offset ? parseInt(args.offset) - 1 : 0;
 		const limit = args.limit ? parseInt(args.limit) : DEFAULT_READ_LIMIT;
 
-		return lines.slice(offset, offset + limit).join('\n');
+		if (offset >= lines.length) {
+			return `... [offset ${offset + 1} is past end of file. File has ${lines.length} lines.]`;
+		}
+
+		const end = Math.min(offset + limit, lines.length);
+		let out = lines.slice(offset, end).join('\n');
+
+		if (end < lines.length) {
+			out += `\n\n... [${lines.length - end} more line(s) not shown — ${lines.length} total, showing ${offset + 1}-${end}. Continue with offset=${end + 1} or raise limit.]`;
+		}
+		return out;
 	},
 };

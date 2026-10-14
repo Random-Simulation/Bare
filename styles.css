@@ -1637,3 +1637,19 @@ html.temporary-session #history-close-btn:hover,
 html.temporary-session .history-item-delete:hover {
   color: #7a6099;
 }
+
+/* ------------------------------------------------------------------ */
+/* Handoff separator — shown when context is compacted via handoff    */
+/* ------------------------------------------------------------------ */
+.handoff-separator {
+  text-align: center;
+  color: var(--text-tert);
+  font-size: 0.82em;
+  font-weight: 500;
+  padding: 10px 0;
+  margin: 12px 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  letter-spacing: 0.02em;
+  user-select: none;
+}

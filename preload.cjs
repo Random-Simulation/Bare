@@ -9,6 +9,7 @@ const { contextBridge, ipcRenderer } = require("electron");
 const INVOKE_CHANNELS = new Set([
 	'tools:get-schemas',
 	'tool:execute',
+	'tool:cancel',
 	'app:template-path',
 	'app:user-data-dir',
 	'app:system-prompt-addition',

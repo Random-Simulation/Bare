@@ -19,7 +19,7 @@ import {
 } from './utils.js';
 import { createThinkBlock, renderLazyContent, completeWriteBlock } from './ui-blocks.js';
 import { hideQuietStatus, showQuietStatus, logThink, logUserMessage, logAssistantText, logToolCall, logSystemMessage, logErrorMessage } from './verbose-mode.js';
-import { saveHistoryFile } from './history-store.js';
+import { saveHistoryFile, newHistoryId } from './history-store.js';
 
 /* ------------------------------------------------------------------ */
 /* logUserMessage now takes (displayText, fullText?) — displayText is
@@ -27,10 +27,11 @@ import { saveHistoryFile } from './history-store.js';
    provided) is the agent-facing text containing attachment content.
 /* ------------------------------------------------------------------ */
 import { buildMessages, setTools, detectParserBug, finalizeToolCalls } from './message-builder.js';
-import { truncateContextIfNeeded } from './context-truncation.js';
+import { truncateContextIfNeeded, resetTruncationState } from './context-truncation.js';
 import { handleCrashRecovery, salvagePartialAssistant } from './crash-recovery.js';
 import UIRegistry, { GENERIC_HANDLER } from './ui-registry.js';
 import { requestPermission, needsPermission } from './permission-toast.js';
+import { execTool } from './tool-invoke.js';
 
 /* ------------------------------------------------------------------ */
 /* Dynamic tools (fetched from main process via IPC)                  */
@@ -40,6 +41,137 @@ let tools = [];
 export async function loadTools() {
   tools = await window.electron.invoke('tools:get-schemas');
   setTools(tools);
+}
+
+/* ------------------------------------------------------------------ */
+/* Context handoff — tools-free request for a fresh-start message     */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Perform a context handoff: inject a handoff prompt, make a LLM request,
+ * and stream the response into the UI as a normal agent message. The
+ * history is NOT mutated by this function (the prompt is pushed and
+ * popped). Tools are intentionally kept in the request to preserve the
+ * KV cache — the model is instructed via the prompt not to use them, and
+ * a short-response guard catches tool-call preambles.
+ *
+ * The handoff fetch uses a dedicated AbortController stored on
+ * window.__currentAbort so the Stop button can cancel it. A 120-second
+ * timeout prevents a hung server from blocking the loop indefinitely.
+ *
+ * @param {Array} history - The message history array (prompt pushed/popped)
+ * @param {HTMLElement} chat - The chat container element
+ * @param {Function} scrollToBottom - Scroll-to-bottom helper
+ * @returns {Promise<string>} The handoff message text
+ * @throws {Error} if the request fails or is aborted
+ */
+async function performHandoff(history, chat, scrollToBottom) {
+  const handoffPrompt = [
+    'Your context is being compacted. You are being handed off to a fresh',
+    'agent instance with NO memory of this conversation. Your response will',
+    'be the new agent\'s ONLY task description — it cannot see this conversation.',
+    '',
+    'Write a comprehensive, self-contained handoff message. Structure it as:',
+    '',
+    '## Task',
+    '<what the user originally asked for>',
+    '',
+    '## Completed',
+    '<specific things done: files created or modified, decisions made, results achieved>',
+    '',
+    '## Remaining',
+    '<what still needs to be done>',
+    '',
+    '## Key Context',
+    '<state, constraints, patterns, file paths, function names the next agent needs>',
+    '',
+    'Be concrete. Include file paths, function names, and specific details.',
+    'Do NOT write "as discussed above" or reference this conversation —',
+    'the next agent has no access to it.',
+    '',
+    'IMPORTANT: Do NOT make any tool calls. Whatever your next output is will be sent to the agent. Do NOT say "let me check" or',
+    '"let me verify". Write the handoff message directly as your response immediately as your next message.',
+  ].join('\n');
+
+  // Push the handoff prompt so it is included in the request.
+  // System prompt and tools are unchanged — this keeps the KV cache warm
+  // so only the new user message tokens are processed (fast path).
+  history.push({ role: 'user', content: handoffPrompt, _handoffRequest: true });
+
+  try {
+    const messages = await buildMessages(history);
+    const model = getModelParam();
+
+    // Use a dedicated controller so the Stop button can cancel the
+    // handoff. A 120s timeout prevents a hung server from blocking.
+    const handoffAbort = new AbortController();
+    window.__currentAbort = handoffAbort;
+    const HANDOFF_TIMEOUT_MS = 120000;
+    const timeoutId = setTimeout(() => handoffAbort.abort(), HANDOFF_TIMEOUT_MS);
+
+    const res = await fetch(getApiUrl() + getEndpoint(), {
+      method: 'POST',
+      headers: getApiHeaders(),
+      body: JSON.stringify({ messages, stream: true, tools, model, ...getBodyExtras() }),
+      signal: handoffAbort.signal,
+    });
+
+    clearTimeout(timeoutId);
+
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      throw new Error(`Handoff request failed: ${res.status} ${errBody}`);
+    }
+
+    // Stream the handoff message into the UI as a visible agent message
+    let text = '';
+    let finishReason = null;
+    let assistantDiv = null;
+
+    for await (const event of parseSSE(res.body)) {
+      if (event.type === 'content') {
+        text += event.text;
+        if (!assistantDiv) {
+          assistantDiv = document.createElement('div');
+          assistantDiv.className = 'chat-item msg ai markdown-content';
+          assistantDiv.dataset.seq = ++window.__seq;
+          assistantDiv.dataset.order = ++window.__order;
+          chat.appendChild(assistantDiv);
+        }
+        scheduleUpdate(() => {
+          try {
+            renderMarkdownTo(assistantDiv, text);
+          } catch (e) {
+            assistantDiv.innerHTML = `<pre style="white-space: pre-wrap;">${escHtml(text)}</pre>`;
+          }
+          scrollToBottom();
+        });
+      }
+      if (event.type === 'done') {
+        finishReason = event.finishReason;
+        break;
+      }
+    }
+
+    const result = text.trim();
+    // Safety net: if the text is too short, the model likely made a tool
+    // call instead of writing the handoff (e.g. "let me verify this first").
+    // A real handoff message is substantial; a tool-call preamble is not.
+    // Note: finish_reason may be 'tool_calls' if the model calls
+    // finish_task after writing the message — that's fine, the text is
+    // already captured. The caller's catch block falls back to a stub pass.
+    if (result.length < 150) {
+      throw new Error(`Handoff failed: response too short to be a handoff message (${result.length} chars, finish_reason: ${finishReason})`);
+    }
+
+    // Finalize: add copy buttons to the completed message
+    if (assistantDiv) addCopyButtons(assistantDiv);
+
+    return result;
+  } finally {
+    // Clean up: remove the handoff prompt from history
+    history.pop();
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -222,10 +354,100 @@ export async function send({ history, queuedMessages, chat, prompt, stopBtn, tex
 
     /* --- Context auto-truncation (preemptive, llama.cpp only) --- */
     if (!['ollama', 'vllm'].includes(window.__settings?.serverType)) {
-      const truncated = truncateContextIfNeeded(history, window.__currentCtxPct);
-      if (truncated) {
-        saveFullSession(history).catch(() => {});
-        window.__currentCtxPct = 60; // conservative estimate until poll corrects
+      const truncResult = truncateContextIfNeeded(history, window.__currentCtxPct);
+      if (truncResult === 'handoff') {
+        /* --- Handoff: agent writes a fresh-start message, context resets --- */
+        saveFullSession(history, window.__eventLog || []).catch(() => {});
+        addToast('Context full, handover being prepared', 'info', 5000);
+
+        try {
+          const handoffText = await performHandoff(history, chat, scrollToBottom);
+
+          // ── Persist the old session before wiping ──────────────────────
+          // Isolated in its own try/catch so a save failure (disk full,
+          // IPC error) doesn't prevent the handoff from proceeding.
+          const s = window.__session;
+          if (!s.isTemporarySession && s.currentHistoryId) {
+            try {
+              await saveHistoryFile({
+                history,
+                chatHtml: chat.innerHTML,
+                eventLog: window.__eventLog || [],
+              });
+            } catch (saveErr) {
+              console.warn('[HANDOFF] Failed to save old session (handoff continues):', saveErr.message);
+            }
+          }
+
+          // Clear all UI messages and start fresh
+          chat.innerHTML = '';
+          window.__eventLog = [];
+          window.__seq = 0;
+          window.__order = 0;
+
+          // ── Start a NEW session for the post-handoff conversation ──────
+          // The old session was just saved under its existing ID; the new
+          // one gets a fresh ID so both appear in the history modal.
+          // Title is auto-generated from the handoff text on first save
+          // (uses the local Supra-50M model, falls back to HTTP).
+          s.currentHistoryId = await newHistoryId();
+          s.currentHistoryTitle = null;
+          s.awaitingTitle = false;
+
+          // Render the handoff message as the first user message
+          const handoffDiv = document.createElement('div');
+          handoffDiv.className = 'chat-item msg user markdown-content';
+          handoffDiv.dataset.seq = ++window.__seq;
+          handoffDiv.dataset.order = ++window.__order;
+          try {
+            renderMarkdownTo(handoffDiv, handoffText);
+          } catch {
+            handoffDiv.textContent = handoffText;
+          }
+          addCopyButtons(handoffDiv);
+          chat.appendChild(handoffDiv);
+
+          // Log to the event log for persistence / re-render
+          logUserMessage(handoffText);
+
+          // Restart with fresh context: the handoff message is the new
+          // first user message. All prior history is discarded.
+          history.length = 0;
+          history.push({ role: 'user', content: handoffText, _handoff: true });
+          resetTruncationState(history);
+
+          // Force the context bar to show 0% until the next poll confirms
+          // the new (small) context — prevents a stale high % from the
+          // pre-handoff poll from triggering a false-positive truncation.
+          if (window.resetContextBar) window.resetContextBar();
+
+          // ── Persist the new session (creates sessions/<newId>.json) ────
+          // saveHistoryFile auto-generates the title from the handoff text
+          // via the local titler model when currentHistoryTitle is null.
+          if (!s.isTemporarySession) {
+            await saveHistoryFile({
+              history,
+              chatHtml: chat.innerHTML,
+              eventLog: window.__eventLog || [],
+            });
+          }
+
+          scrollToBottom();
+
+          // Reset the context bar estimate — fresh context is small
+          window.__currentCtxPct = 10;
+        } catch (handoffErr) {
+          // Handoff failed — fall back to a forced stub pass so the
+          // context still gets truncated and the loop can continue.
+          console.warn('[HANDOFF] Failed, falling back to normal truncation:', handoffErr.message);
+          truncateContextIfNeeded(history, 100, true, true); // skipHandoff: force a stub
+          saveFullSession(history).catch(() => {});
+          window.__currentCtxPct = 50;
+        }
+      } else if (truncResult) {
+        // Normal stub/wipe pass
+        saveFullSession(history, window.__eventLog || []).catch(() => {});
+        window.__currentCtxPct = 50; // conservative estimate until poll corrects
       }
     }
 
@@ -470,44 +692,22 @@ export async function send({ history, queuedMessages, chat, prompt, stopBtn, tex
         assistantMessageDiv.remove();
       }
 
-      /* --- handle finish_task --- */
+      /* --- finish_task: detect it, but do NOT stop the loop here ---
+         A model may batch finish_task together with real work (the system
+         prompt explicitly encourages batching independent tool calls). The
+         early return that used to live here broke that batch twice over:
+           1. sibling calls (write/edit/bash) were never executed, so the
+              work the agent believed it had done silently never happened;
+           2. the assistant message was still pushed with a tool_calls entry
+              for every call in the batch, but no role:"tool" result was ever
+              appended for any of them - leaving history in a state that
+              violates the tool-calling protocol. That state was then saved
+              to disk and replayed on resume, and hit immediately whenever a
+              steering message made the loop continue.
+         The loop now terminates only after every call in the batch has run
+         and every tool_call has a matching result - see the end of the
+         execute block below. */
       const finishTool = completedToolCalls.find(tc => tc.name === 'finish_task');
-      if (finishTool) {
-        const ftUiBlock = toolUIBlocks.get(finishTool.id);
-        if (ftUiBlock) {
-          const ftHandler = UIRegistry.get('finish_task');
-          if (ftHandler && ftHandler.complete) ftHandler.complete(ftUiBlock);
-        }
-
-        // Log in DOM order: think → assistant
-        if (hasThinking || thinkText.trim()) {
-          logThink(thinkText.trim(), !!think?._isOpen);
-        }
-        if (assistantText.trim()) logAssistantText(assistantText.trim());
-        history.push({
-          role: 'assistant',
-          content: buildAssistantContent(assistantText, thinkText),
-          reasoning: thinkText.trim() || undefined,
-          tool_calls: completedToolCalls.map(tc => ({
-            id: tc.id,
-            type: 'function',
-            function: { name: tc.name, arguments: JSON.stringify(tc.args) },
-          })),
-        });
-        for (const [id, uiBlock] of toolUIBlocks) {
-          if (id !== finishTool.id) {
-            if (uiBlock.block?.details) uiBlock.block.details.remove();
-            else if (uiBlock.block?.el) uiBlock.block.el.remove();
-          }
-        }
-        toolUIBlocks.clear();
-        // If the user typed a steering message during this turn, continue the loop
-        // so it gets injected at the top rather than being silently dropped.
-        if (queuedMessages.length > 0) {
-          continue;
-        }
-        break;
-      }
 
       /* --- execute tool calls --- */
       if (completedToolCalls.length > 0) {
@@ -552,8 +752,11 @@ export async function send({ history, queuedMessages, chat, prompt, stopBtn, tex
                 execContext = await handler.preExecute(tc);
               }
 
-              // Execute the tool
-              const result = await window.electron.invoke('tool:execute', tc.name, tc.args);
+              // Execute the tool. currentAbort.signal makes the call
+              // cancellable: Stop or a steering interrupt now tears it down in
+              // the main process instead of leaving the loop blocked until the
+              // tool happened to finish (a dev server, npm install, big grep).
+              const result = await execTool(tc.name, tc.args, currentAbort.signal);
 
               // Post-execution UI update
               if (handler.complete) {
@@ -608,6 +811,20 @@ export async function send({ history, queuedMessages, chat, prompt, stopBtn, tex
         toolExecutions.length = 0;
         executedToolIds.clear();
         completedToolCalls.length = 0;
+
+        /* --- finish_task ends the loop, but only now: every sibling call
+           above has really executed, and every tool_call in the assistant
+           message now has a matching role:"tool" result. UI completion for
+           the finish_task block itself was handled by its registry handler
+           in the execution pass, same as any other tool. --- */
+        if (finishTool) {
+          // If the user typed a steering message during this turn, continue
+          // so it gets injected at the top rather than being silently dropped.
+          if (queuedMessages.length > 0) {
+            continue;
+          }
+          break;
+        }
       } else {
         if (!assistantText.trim() && !hasThinking && completedToolCalls.length === 0) {
           throw new Error('Empty response');
@@ -689,7 +906,7 @@ export async function send({ history, queuedMessages, chat, prompt, stopBtn, tex
       if (isContextOverflow) {
         console.log('[CTX OVERFLOW] Server rejected request — truncating and retrying...');
         saveFullSession(history).catch(() => {});
-        truncateContextIfNeeded(history, 100, true); // force=true bypasses threshold
+        truncateContextIfNeeded(history, 100, true, true); // force=true, skipHandoff=true (overflow needs space, not handoff)
         window.__currentCtxPct = 60;
         if (think?.details) {
           try { think.details.remove(); } catch {}

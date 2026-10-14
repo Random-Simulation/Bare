@@ -25,6 +25,16 @@ import {
 } from './ui-blocks.js';
 
 import {
+	grepPartsFromArgs,
+	grepPartsFromPartial,
+	mergeGrepParts,
+	grepStatusLine,
+	grepQueryLine,
+	grepErrorMessage,
+	completeGrepBlock,
+} from './grep-display.js';
+
+import {
 	isImageResult,
 	parseImageMarker,
 } from './message-builder.js';
@@ -335,6 +345,56 @@ UIRegistry.set('read', {
 		}
 		if (uiBlock?.quiet) hideQuietStatus();
 	}
+});
+
+/* -- grep -- */
+UIRegistry.set('grep', {
+	create: (entry, order) => {
+		const parts = grepPartsFromPartial(entry);
+		const statusText = grepStatusLine(parts, { streaming: true });
+
+		if (!isVerbose()) {
+			showQuietStatus(statusText);
+			return { type: 'grep', block: null, quiet: true, parts, order };
+		}
+
+		const block = createGenericToolBlock('grep', statusText);
+		insertBlock(block.el, order);
+		return { type: 'grep', block, parts, order };
+	},
+
+	update: (uiBlock, entry) => {
+		const parts = mergeGrepParts(uiBlock?.parts, grepPartsFromPartial(entry));
+		if (!parts.pattern) return;   // still no usable text to show
+		uiBlock.parts = parts;
+
+		const text = grepStatusLine(parts, { streaming: true });
+		if (uiBlock.quiet) showQuietStatus(text);
+		if (!uiBlock.block) return;
+
+		uiBlock.block.summary.textContent = text;
+		uiBlock.block._rawContent = grepQueryLine(parts);
+		if (uiBlock.block._isOpen) renderLazyContent(uiBlock.block, uiBlock.block.code);
+	},
+
+	complete: (uiBlock, result, tc) => {
+		const parts = mergeGrepParts(uiBlock?.parts, grepPartsFromArgs(tc?.args));
+		logToolCall('grep', tc?.args, result, null, {
+			command: grepQueryLine(parts),
+			toolOpen: uiBlock?.block?.details?.open || false,
+		});
+		if (uiBlock?.block) completeGrepBlock(uiBlock.block, parts, result, null);
+		if (uiBlock?.quiet) hideQuietStatus();
+	},
+
+	completeError: (uiBlock, error, tc) => {
+		const parts = mergeGrepParts(uiBlock?.parts, grepPartsFromArgs(tc?.args));
+		logToolCall('grep', tc?.args, null, error);
+		if (uiBlock?.block) completeGrepBlock(uiBlock.block, parts, null, error);
+		// Leave the reason visible in quiet mode — a bad pattern would otherwise
+		// vanish and the search would just look like it found nothing.
+		if (uiBlock?.quiet) showQuietStatus(grepErrorMessage(error));
+	},
 });
 
 /* -- websearch -- */

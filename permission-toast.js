@@ -17,6 +17,7 @@ const TOOL_RISK = {
 	edit: 'medium',
 	finish_task: 'low',
 	read: 'low',
+	grep: 'low',        // read-only search; prompting on every lookup would be brutal
 	websearch: 'low',
 	// Custom plugins (anything not in this map) default to 'medium'
 };
@@ -27,6 +28,7 @@ const TOOL_LABELS = {
 	write: 'write a file',
 	edit: 'edit a file',
 	read: 'read a file',
+	grep: 'search file contents',
 	websearch: 'search the web',
 	finish_task: 'finish the task',
 };

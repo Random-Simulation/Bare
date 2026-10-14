@@ -74,6 +74,7 @@ module.exports = {
   execute: async (args, ctx) => {
     // ctx.workDir     — current working directory
     // ctx.settingsFile — path to bare.json in user data dir
+    // ctx.signal      — AbortSignal; aborted when the user presses Stop
     // args contains the tool arguments from the LLM
     // Return a string result
     return "result";
@@ -81,9 +82,31 @@ module.exports = {
 };
 
 // ============================================================================
+// CANCELLATION (optional but recommended for slow tools)
+// ============================================================================
+// Pressing Stop aborts ctx.signal. Ignoring it is allowed — the renderer stops
+// waiting either way — but then the tool keeps running in the background
+// (a dev server keeps holding the port, a download keeps writing). To be a
+// good citizen:
+//
+//   execute: async (args, ctx) => {
+//     if (ctx.signal?.aborted) return "cancelled";      // never start
+//     const t = setInterval(doWork, 500);
+//     return new Promise((resolve) => {
+//       const stop = () => { clearInterval(t); resolve("cancelled"); };
+//       ctx.signal?.addEventListener('abort', stop, { once: true });
+//       whenDone(() => { ctx.signal?.removeEventListener('abort', stop); resolve("done"); });
+//     });
+//   }
+//
+// If you spawn child processes, kill the whole TREE on abort, not just the
+// direct child — on Windows the child of cmd.exe survives proc.kill() and keeps
+// running. See plugins/bash.js killTree() for the working pattern.
+
+// ============================================================================
 // RULES
 // ============================================================================
-// - Do NOT override core tools (read, edit, write, bash, finish_task)
+// - Do NOT override core tools (read, grep, edit, write, bash, finish_task)
 //   unless intentionally replacing them. All core tools are plugins in %APPDATA%\\bare\\Plugins.
 // - The execute function receives (args, ctx) where ctx has workDir.
 // - Always return a string from execute().
