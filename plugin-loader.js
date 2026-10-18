@@ -35,11 +35,17 @@ function loadPlugins() {
 
 	const files = fs.readdirSync(pluginsDir).filter(f => f.endsWith('.js'));
 
+	// Clear require cache for the plugin files AND any shared modules they
+	// require from inside the plugins dir (e.g. weblib/). Deleting only the
+	// top-level file leaves stale dependencies: Node re-serves the old module
+	// from cache and the update never lands.
+	const cachedPrefix = path.resolve(pluginsDir) + path.sep;
+	for (const key of Object.keys(require.cache)) {
+		if (key.startsWith(cachedPrefix)) delete require.cache[key];
+	}
+
 	for (const file of files) {
 		const filePath = path.join(pluginsDir, file);
-
-		// Clear require cache so changes are picked up
-		try { delete require.cache[require.resolve(filePath)]; } catch { /* ignore */ }
 
 		try {
 			const plugin = require(filePath);
