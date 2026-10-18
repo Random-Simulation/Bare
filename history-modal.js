@@ -57,7 +57,10 @@ export function initHistoryModal(deps) {
 
 			const dateEl = document.createElement('span');
 			dateEl.className = 'history-item-date';
-			dateEl.textContent = formatDate(session.createdAt);
+			// Most chats are resumed later — show when they were last touched,
+			// not just when they were created (ordering already follows this).
+			dateEl.textContent = formatDate(session.updatedAt || session.createdAt);
+			dateEl.title = 'Last updated';
 
 			const deleteBtn = document.createElement('button');
 			deleteBtn.className = 'history-item-delete';

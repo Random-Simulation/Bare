@@ -106,6 +106,12 @@ export async function switchToHistory(deps, id) {
 	const data = await loadHistory(id);
 	if (!data || !data.history) return;
 
+	// Opening a chat makes it the active session: move the restart pointer to
+	// it and drop any mid-loop checkpoint left over from a *different* chat,
+	// so a later restart can never resurrect foreign state into this session.
+	await window.electron.invoke('sessions:set-last', id).catch(() => {});
+	await window.electron.invoke('session:clear-full').catch(() => {});
+
 	loadHistoryIntoState(data);
 }
 

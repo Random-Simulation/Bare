@@ -1,4 +1,4 @@
-import { escHtml, setAutoScroll, getScrollToBottom, saveSession, restoreSession, clearSession } from './utils.js';
+import { escHtml, setAutoScroll, getScrollToBottom, saveSession, restoreSession, clearSession, flushSessionSync } from './utils.js';
 import { loadTools, send } from './agentic-loop.js';
 import { initSettings } from './settings.js';
 import { initToolLog, applyVerboseMode, applyPendingVerboseMode, renderChatFromLog } from './verbose-mode.js';
@@ -175,6 +175,13 @@ window.saveSession = async () => {
 	await saveSession(history, chat.innerHTML);
 };
 
+// Flush session state synchronously when the window closes/unloads. The
+// loop-end save is an async fire-and-forget IPC that can lose the final
+// turns if the app is closed the moment a task finishes. Both events are
+// handled (idempotent) because Chromium fires whichever fits the teardown.
+window.addEventListener('beforeunload', () => { flushSessionSync(history, chat.innerHTML); });
+window.addEventListener('pagehide', () => { flushSessionSync(history, chat.innerHTML); });
+
 /* ------------------------------------------------------------------ */
 /* Input handling                                                      */
 /* ------------------------------------------------------------------ */
@@ -297,16 +304,46 @@ initShortcuts({
   setTimeout(() => showFolderPromptOrWorkDir(), 500);
 
   // Restore the last active saved conversation history on startup.
-  // Check if a mid-loop checkpoint (full_session.json) is fresher than the
-  // last completed session save — covers the crash/close-mid-loop scenario.
+  // Choose between the last completed session save and the mid-loop
+  // checkpoint (full_session.json) using these rules:
+  //  - A checkpoint only counts if it belongs to the same session as the
+  //    saved file — a stale checkpoint from another session must never
+  //    hijack or overwrite what the user was actually last working on.
+  //  - Freshness is decided by timestamps (savedAt vs updatedAt), NOT by
+  //    message count: context truncation shrinks history arrays mid-loop,
+  //    so the old length rule silently discarded the newer-but-shorter
+  //    checkpoint — usually the last 5-20 turns of a long tool-heavy run.
+  //  - Legacy checkpoints (written without savedAt/sessionId) fall back to
+  //    the old length rule as best effort.
   const last = await window.electron.invoke('sessions:last');
   const checkpoint = await window.electron.invoke('session:load-full');
 
-  if (checkpoint?.history?.length > (last?.history?.length || 0)) {
-    // Checkpoint is ahead of the saved session — restore from it
+  const cpOwnId = checkpoint?.sessionId || null;
+  const cpSameSession = !cpOwnId || !last?.id || cpOwnId === last.id;
+  const cpFresher = checkpoint?.savedAt
+    ? Number(checkpoint.savedAt) > (Date.parse(last?.updatedAt || last?.createdAt || '') || 0)
+    : (checkpoint?.history?.length || 0) > (last?.history?.length || 0);
+  const useCheckpoint = !!checkpoint?.history?.length && cpSameSession && cpFresher;
+
+  if (useCheckpoint) {
+    // Work out which saved session this checkpoint continues so the restored
+    // conversation keeps its id instead of silently forking to a new one
+    // (a fork orphans the old entry mid-conversation in the history modal).
+    let id = cpOwnId || last?.id || null;
+    if (!cpOwnId && last?.id) {
+      // Legacy checkpoint with no id: adopt the last id only if the first
+      // user message matches, otherwise this is a different conversation
+      // and must not overwrite the last session.
+      const cpFirst = checkpoint.history.find(m => m.role === 'user')?.content || '';
+      const lastFirst = (last.history || []).find(m => m.role === 'user')?.content || '';
+      id = (cpFirst && cpFirst === lastFirst) ? last.id : null;
+    }
+    if (id) window.electron.invoke('sessions:set-last', id).catch(() => {});
     loadHistoryIntoState({
-      id: last?.id || null,
-      title: last?.title || 'Untitled Chat',
+      id,
+      // Only reuse the saved title when we actually adopted that session; a
+      // null id means a different conversation, so let title generation run.
+      title: id ? (last?.title || 'Untitled Chat') : null,
       history: checkpoint.history,
       eventLog: checkpoint.eventLog || [],
     });

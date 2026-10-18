@@ -371,6 +371,7 @@ export function scheduleUpdate(fn) {
 
 export async function saveSession(history, chatHtml) {
 	const workDir = await window.electron.invoke('fs:workdir');
+	_cachedWorkDir = workDir;
 	const eventLog = window.__eventLog || [];
 	await window.electron.invoke('session:save', { history, chatHtml, workDir, eventLog });
 
@@ -408,9 +409,47 @@ export async function clearSession() {
 	await window.electron.invoke('session:clear');
 }
 
+// Cached workDir — async saves refresh it; the synchronous unload flush can't
+// await an IPC round-trip, so it falls back to this (or the startup snapshot).
+let _cachedWorkDir = null;
+
 export async function saveFullSession(history, eventLog) {
+	// Temporary sessions must never leave a checkpoint behind — an old build
+	// leaked them into full_session.json, where a later restart could restore
+	// "deleted" temp content into whatever session happened to be open.
+	if (window.__session?.isTemporarySession) return;
 	const workDir = await window.electron.invoke('fs:workdir');
-	await window.electron.invoke('session:save-full', { history, eventLog, workDir });
+	_cachedWorkDir = workDir;
+	await window.electron.invoke('session:save-full', {
+		history,
+		eventLog: eventLog || [],
+		workDir,
+		sessionId: window.__session?.currentHistoryId || null,
+		savedAt: Date.now(),
+	});
+}
+
+/**
+ * Synchronous session flush for beforeunload. Guarantees the current state is
+ * on disk even if the window closes the instant a task finishes (the normal
+ * loop-end save is an async IPC that can lose that race).
+ */
+export function flushSessionSync(history, chatHtml) {
+	const s = window.__session;
+	if (s?.isTemporarySession) return;
+	if (!history || history.length === 0) return;
+	try {
+		window.electron.sendSync('session:flush-sync', {
+			id: s?.currentHistoryId || null,
+			title: s?.currentHistoryTitle || null,
+			history,
+			chatHtml,
+			eventLog: window.__eventLog || [],
+			workDir: _cachedWorkDir ?? window.__initDir ?? null,
+		});
+	} catch (e) {
+		console.warn('Synchronous session flush failed:', e);
+	}
 }
 
 /* ------------------------------------------------------------------ */

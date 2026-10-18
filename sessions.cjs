@@ -26,6 +26,17 @@ function _indexPath() {
   return path.join(sessionsDir, INDEX_FILE);
 }
 
+// Atomic write: land bytes in a sibling .tmp file, then rename over the
+// target. rename is atomic on NTFS/POSIX, so a kill/power-loss mid-write can
+// never leave a truncated (unparseable) session/checkpoint file behind — a
+// corrupt file used to silently fail loadSession() and fork the conversation
+// onto a new session id, orphaning the old entry in the history modal.
+function atomicWrite(fp, data) {
+  const tmp = fp + ".tmp";
+  fs.writeFileSync(tmp, data, "utf8");
+  fs.renameSync(tmp, fp);
+}
+
 function _loadIndex() {
   if (_indexCache) return _indexCache;
   _indexCache = new Map();
@@ -40,15 +51,28 @@ function _loadIndex() {
 
 function _saveIndex() {
   try {
-    fs.writeFileSync(_indexPath(), JSON.stringify(Object.fromEntries(_indexCache)), "utf8");
+    atomicWrite(_indexPath(), JSON.stringify(Object.fromEntries(_indexCache)));
   } catch (e) { console.error("Failed to save session index:", e); }
 }
 
 // ── Last-session tracking ──
 
 function _saveLastSessionId(id) {
-  try { fs.writeFileSync(lastSessionFile, JSON.stringify({ id }), "utf8"); }
+  try { atomicWrite(lastSessionFile, JSON.stringify({ id })); }
   catch (e) { console.error("Failed to save last session ID:", e); }
+}
+
+/** Point the restart pointer at a specific session (e.g. when the user opens
+ *  an older chat from the history modal, the restarted app should come back
+ *  to that same chat, not whatever was last auto-saved). */
+function setLastSessionId(id) {
+  if (!id) return;
+  _saveLastSessionId(id);
+}
+
+/** Title of a saved session from the index (null if unknown). */
+function getSessionTitle(id) {
+  return _loadIndex().get(id)?.title || null;
 }
 
 function _loadLastSessionId() {
@@ -90,16 +114,27 @@ function listSessions() {
         // Unknown file (legacy or added manually) — parse once, then index it.
         try {
           const data = JSON.parse(fs.readFileSync(path.join(sessionsDir, file), "utf8"));
-          meta = { title: data.title || "Untitled", createdAt: data.createdAt };
+          meta = { title: data.title || "Untitled", createdAt: data.createdAt, updatedAt: data.updatedAt };
           index.set(id, meta);
           dirty = true;
         } catch { /* skip corrupt files */ }
       }
-      if (meta) sessions.push({ id, title: meta.title, createdAt: meta.createdAt });
+      if (meta) {
+        // Sessions saved before updatedAt existed fall back to file mtime —
+        // cheap, and keeps the modal's ordering truthful for old files.
+        let updatedAt = meta.updatedAt;
+        if (!updatedAt) {
+          try { updatedAt = fs.statSync(path.join(sessionsDir, file)).mtime.toISOString(); }
+          catch { updatedAt = meta.createdAt; }
+        }
+        sessions.push({ id, title: meta.title, createdAt: meta.createdAt, updatedAt });
+      }
     }
 
     if (dirty) _saveIndex();
-    sessions.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+    // Sort by most recently *updated*, not created — a session resumed weeks
+    // later should surface at the top of the modal.
+    sessions.sort((a, b) => new Date(b.updatedAt || b.createdAt) - new Date(a.updatedAt || a.createdAt));
     return sessions;
   } catch (e) {
     console.error("Failed to list sessions:", e);
@@ -130,10 +165,13 @@ function saveSession({ id, title, history, chatHtml, eventLog }) {
       } catch { /* use new timestamp */ }
     }
     createdAt = createdAt || new Date().toISOString();
-    fs.writeFileSync(fp, JSON.stringify({
-      id, title, createdAt, history, chatHtml, eventLog,
-    }), "utf8");
-    index.set(id, { title: title || "Untitled", createdAt });
+    const updatedAt = new Date().toISOString();
+    // Never let a titleless save wipe an established title.
+    const finalTitle = title || index.get(id)?.title || "Untitled";
+    atomicWrite(fp, JSON.stringify({
+      id, title: finalTitle, createdAt, updatedAt, history, chatHtml, eventLog,
+    }));
+    index.set(id, { title: finalTitle, createdAt, updatedAt });
     _saveIndex();
     _saveLastSessionId(id);
   } catch (e) { console.error("Failed to save session:", e); }
@@ -158,4 +196,4 @@ function loadLastSession() {
   return loadSession(lastId);
 }
 
-module.exports = { listSessions, loadSession, saveSession, deleteSession, newSessionId, loadLastSession, clearLastSession };
+module.exports = { listSessions, loadSession, saveSession, deleteSession, newSessionId, loadLastSession, clearLastSession, setLastSessionId, getSessionTitle, atomicWrite };

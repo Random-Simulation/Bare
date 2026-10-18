@@ -77,7 +77,20 @@ function copyBundledFile(basename, force) {
 
 /**
  * Copy bundled core plugins from the project's plugins/ folder to the user data Plugins/ dir.
- * Always overwrites bundled core plugins so updates propagate. Custom user plugins are untouched.
+ * Runs on every launch (not just first) so plugin updates propagate to existing profiles.
+ *
+ * Recursive walk so plugins that live in subfolders — e.g. webfetch.js / webscan.js /
+ * websearch.js which do `require("./weblib")` against the plugins/weblib/ subfolder —
+ * land intact in the user profile. A flat .js-only copy silently dropped those
+ * subfolders and every dependent plugin then failed at require() time.
+ *
+ * Deliberate semantics:
+ *   - Bundled files always overwrite their counterparts (updates win).
+ *   - Files that exist only in the user's Plugins dir (custom plugins) are NEVER
+ *     touched, because the walk only enumerates what's in the bundled source tree.
+ *   - Uses readdirSync / statSync / copyFileSync / mkdirSync (not fs.cpSync) so it
+ *     behaves identically whether bundledDir is a plain folder in dev or an
+ *     asar-mounted path inside a packaged electron-builder build.
  */
 function copyBundledPlugins() {
 	const bundledDir = path.join(RESOURCES, 'plugins');
@@ -89,28 +102,42 @@ function copyBundledPlugins() {
 	// Ensure user plugins directory exists
 	fs.mkdirSync(userPluginsDir, { recursive: true });
 
-	// List bundled plugin files
-	const bundledFiles = fs.readdirSync(bundledDir).filter(f => f.endsWith('.js'));
-	if (bundledFiles.length === 0) {
-		console.log('[init] no bundled plugins to copy');
-		return;
-	}
-
 	let copied = 0;
-	for (const file of bundledFiles) {
-		const src = path.join(bundledDir, file);
-		const dst = path.join(userPluginsDir, file);
-		try {
-			fs.copyFileSync(src, dst);
-			copied++;
-		} catch (e) {
-			console.warn('[init] failed to copy plugin', file, ':', e.message);
+	const walk = (srcDir, dstDir) => {
+		let entries;
+		try { entries = fs.readdirSync(srcDir); } catch (e) {
+			console.warn('[init] failed to read', srcDir, ':', e.message);
+			return;
 		}
-	}
-	console.log(`[init] copied ${copied} bundled plugin(s) to`, userPluginsDir);
+		for (const entry of entries) {
+			const src = path.join(srcDir, entry);
+			const dst = path.join(dstDir, entry);
+			let st;
+			try { st = fs.statSync(src); } catch { continue; }
+
+			if (st.isDirectory()) {
+				try {
+					fs.mkdirSync(dst, { recursive: true });
+					walk(src, dst);
+				} catch (e) {
+					console.warn('[init] failed to copy dir', entry, ':', e.message);
+				}
+			} else if (st.isFile()) {
+				try {
+					fs.copyFileSync(src, dst);   // bundled always wins on collision
+					copied++;
+				} catch (e) {
+					console.warn('[init] failed to copy plugin', entry, ':', e.message);
+				}
+			}
+			// symlinks / special files: intentionally skipped
+		}
+	};
+	walk(bundledDir, userPluginsDir);
+	console.log(`[init] synced ${copied} bundled plugin file(s) to`, userPluginsDir);
 }
 
-/** Ensure user data dir exists and copy bundled files on first launch */
+/** Ensure user data dir exists and re-sync bundled files/plugins on every launch */
 function ensureUserData() {
 	fs.mkdirSync(userDataDir, { recursive: true });
 
@@ -339,7 +366,7 @@ ipcMain.handle("fs:pick-folder", async () => {
 
 function _save(data) {
 	try {
-		fs.writeFileSync(sessionFile, JSON.stringify(data), "utf8");
+		sessions.atomicWrite(sessionFile, JSON.stringify(data));
 	} catch (e) {
 		console.error("Failed to save session:", e);
 	}
@@ -368,7 +395,15 @@ ipcMain.handle("session:clear", async () => {
 ipcMain.handle("session:save-full", async (_event, data) => {
 	try {
 		const fullPath = path.join(userDataDir, 'full_session.json');
-		fs.writeFileSync(fullPath, JSON.stringify({ history: data.history, eventLog: data.eventLog }, null, 2), "utf8");
+		// sessionId + savedAt let the startup restore decide whether this
+		// checkpoint belongs to (and is fresher than) the last saved session —
+		// instead of the old history.length rule, which truncation breaks.
+		sessions.atomicWrite(fullPath, JSON.stringify({
+			history: data.history,
+			eventLog: data.eventLog || [],
+			sessionId: data.sessionId || null,
+			savedAt: data.savedAt || Date.now(),
+		}));
 	} catch (e) {
 		console.error("Failed to save full session:", e);
 	}
@@ -399,7 +434,38 @@ ipcMain.handle("sessions:save",       (_e, d)  => sessions.saveSession(d));
 ipcMain.handle("sessions:delete",     (_e, id) => sessions.deleteSession(id));
 ipcMain.handle("sessions:new",        ()       => sessions.newSessionId());
 ipcMain.handle("sessions:last",       ()       => sessions.loadLastSession());
+ipcMain.handle("sessions:set-last",   (_e, id) => sessions.setLastSessionId(id));
 ipcMain.handle("sessions:clear-last", ()       => sessions.clearLastSession());
+
+// Synchronous flush on window unload. The loop-end saveSession() is an async
+// fire-and-forget IPC; if the window closed right after a task finished, that
+// final save could race app teardown and never reach disk. beforeunload in the
+// renderer calls this sendSync handler, which blocks the renderer until every
+// byte is on disk (sessions file + mid-loop checkpoint).
+ipcMain.on("session:flush-sync", (event, data) => {
+	try {
+		const fullPath = path.join(userDataDir, 'full_session.json');
+		sessions.atomicWrite(fullPath, JSON.stringify({
+			history: data.history,
+			eventLog: data.eventLog || [],
+			sessionId: data.id || null,
+			savedAt: Date.now(),
+		}));
+		if (data.id) {
+			sessions.saveSession({
+				id: data.id,
+				title: data.title || sessions.getSessionTitle(data.id) || "Untitled",
+				history: data.history,
+				chatHtml: data.chatHtml,
+				eventLog: data.eventLog || [],
+			});
+		}
+		event.returnValue = true;
+	} catch (e) {
+		console.error("Failed to flush session synchronously:", e);
+		event.returnValue = false;
+	}
+});
 
 ipcMain.handle("title:generate", async (_e, msg) => {
   try { return await titleGen.generateTitle(msg); }

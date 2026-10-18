@@ -6,7 +6,7 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "test": "node tests/edit-dollar-literal.test.js && node tests/grep.test.js && node tests/grep-fixes.test.js && node --no-warnings tests/tool-invoke.test.mjs && node tests/bash-cancel.test.js && node tests/history-integrity.audit.js --selftest && node tests/integrity-sweep.js",
+    "test": "node tests/edit-dollar-literal.test.js && node tests/grep.test.js && node tests/grep-fixes.test.js && node --no-warnings tests/tool-invoke.test.mjs && node tests/bash-cancel.test.js && node tests/history-integrity.audit.js --selftest && node tests/integrity-sweep.js && node tests/persistence-fixes.test.js && node tests/plugin-copy.test.js",
     "test:all": "npm test && npm run test:sanitizer",
     "test:sanitizer": "electron tests/sanitizer-check/main.js",
     "audit:sessions": "node tests/history-integrity.audit.js",

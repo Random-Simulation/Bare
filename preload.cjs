@@ -30,7 +30,9 @@ const INVOKE_CHANNELS = new Set([
 	'sessions:delete',
 	'sessions:new',
 	'sessions:last',
+	'sessions:set-last',
 	'sessions:clear-last',
+	'session:flush-sync',
 	'title:generate',
 	'theme:apply',
 	'theme:dim',
@@ -50,6 +52,12 @@ contextBridge.exposeInMainWorld("electron", {
 			return Promise.reject(new Error(`Blocked IPC channel: ${channel}`));
 		}
 		return ipcRenderer.invoke(channel, ...args);
+	},
+	// Blocking invoke — only used for the synchronous session flush on
+	// beforeunload, where an async save could lose the tail of a session.
+	sendSync: (channel, ...args) => {
+		if (!INVOKE_CHANNELS.has(channel)) return undefined;
+		return ipcRenderer.sendSync(channel, ...args);
 	},
 	getApiUrl: () => API_URL,
 	on: (channel, callback) => {

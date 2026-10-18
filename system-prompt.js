@@ -58,12 +58,12 @@ export async function getSystemPrompt() {
 	}
 
 	let rules = `## Rules
-- **YOU MUST ALWAYS**: Briefly narrate what you are doing/learning when using tools **This is the #1 rule, extremely IMPORTANT** Never silently call tool after tool with no narration. Write why or what you hope to learn or what you just learned from previous tool call.
-- Work neatly - generally keep files <500 lines, single-purpose in big projects.
-- Batch independent tool calls.
+- Briefly narrate what you are doing or have learnt each time when using a tool
+- Work neatly - generally keep files <500 lines, single-purpose in big projects
+- Batch independent tool calls
 - To instantly add a new tool: read the template at {{TOOL_TEMPLATE_PATH}}
-- For Math use $/$ KaTeX with LaTeX syntax for all equations.
-- On task completion: brief summary, then call finish_task.`;
+- For Math use $/$ KaTeX with LaTeX syntax for all equations
+- On task completion: brief summary, then call finish_task`;
 
 	if (safetyRules.length > 0) {
 		rules += '\n\n## Active Safety Restrictions\n' + safetyRules.join('\n');

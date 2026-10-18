@@ -441,7 +441,7 @@ export async function send({ history, queuedMessages, chat, prompt, stopBtn, tex
           // context still gets truncated and the loop can continue.
           console.warn('[HANDOFF] Failed, falling back to normal truncation:', handoffErr.message);
           truncateContextIfNeeded(history, 100, true, true); // skipHandoff: force a stub
-          saveFullSession(history).catch(() => {});
+          saveFullSession(history, window.__eventLog || []).catch(() => {});
           window.__currentCtxPct = 50;
         }
       } else if (truncResult) {
@@ -905,7 +905,7 @@ export async function send({ history, queuedMessages, chat, prompt, stopBtn, tex
         (err.message.toLowerCase().includes('context') || err.message.toLowerCase().includes('token'));
       if (isContextOverflow) {
         console.log('[CTX OVERFLOW] Server rejected request — truncating and retrying...');
-        saveFullSession(history).catch(() => {});
+        saveFullSession(history, window.__eventLog || []).catch(() => {});
         truncateContextIfNeeded(history, 100, true, true); // force=true, skipHandoff=true (overflow needs space, not handoff)
         window.__currentCtxPct = 60;
         if (think?.details) {
@@ -958,6 +958,17 @@ export async function send({ history, queuedMessages, chat, prompt, stopBtn, tex
   stopBtn.classList.remove('visible');
   scrollToBottom();
 
-  // Persist session after each completed turn
-  if (window.saveSession) window.saveSession().catch(console.error);
+  // Persist session after each completed turn. Awaited so the final state is
+  // durable before we declare the turn done — previously a fire-and-forget
+  // save raced app teardown when the window was closed right after a task
+  // finished, silently losing the last turns.
+  try {
+    if (window.saveSession) await window.saveSession();
+    // The completed turn is fully on disk now — drop the mid-loop checkpoint
+    // so a stale copy can never resurface and hijack a later restart.
+    await window.electron.invoke('session:clear-full').catch(() => {});
+  } catch (e) {
+    // Save failed — keep the checkpoint as the safety net for the restart.
+    console.error('Final session save failed (checkpoint kept):', e);
+  }
 }
