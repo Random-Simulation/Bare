@@ -114,6 +114,16 @@ function clip(s, max) {
 	return s.length > max ? s.slice(0, max) + '...' : s;
 }
 
+/**
+ * Like clip(), but `total` includes the ellipsis, so the result is always
+ * <= total characters. Needed where the row has a hard width: clip()'s dots
+ * land on top of `max`, which silently overshoots a budget by 3 and can even
+ * stack with a caller's own trailing dots.
+ */
+function fit(s, total) {
+	return s.length > total ? s.slice(0, Math.max(0, total - 3)) + '...' : s;
+}
+
 /** Basename for display; '.'/'root' collapses to the workDir folder name. */
 function displayName(p) {
 	const name = String(p).split(/[\\/]/).filter(Boolean).pop();
@@ -123,20 +133,34 @@ function displayName(p) {
 	return 'here';
 }
 
+/* Collapsed-row width, in characters. Bounded by the bash block, which shows
+ * "bash: $ " + a 100-char command (+"..."), so a grep row is never wider than
+ * a bash row and neither wraps onto a second line. */
+const STATUS_MAX = 100;
+
 /**
  * One-line description of a search.
  *   Grep "foo" in tests (*.js) · count ±2...      (running)
  *   Grep "foo" in tests (*.js) · count — 6 matches in 3 files   (done)
- * Notes (capped / timed out / skipped secrets) are surfaced so a partial
- * search never looks like a complete one.
+ *
+ * The line is hard-capped at STATUS_MAX so it stays on one row: the counts
+ * are kept (they are the point of the row) and the search description is
+ * clipped to make room for them. grep's own bracketed notes — "capped at N
+ * matches", "output truncated (narrow the pattern…)", the scanned-file count
+ * — are not appended at all; they pushed every real search onto two lines.
+ * Nothing is lost: the raw first line of grep output, notes included, is in
+ * the expandable panel alongside the query.
  */
 export function grepStatusLine(parts, { streaming = false, result = null, error = null } = {}) {
 	if (error) return grepErrorMessage(error);
 
 	const p = parts || {};
-	let line = p.pattern ? `Grep "${clip(p.pattern, 44)}"` : `${capitalise('grep')}`;
-	if (p.path && p.path !== '.') line += ` in ${displayName(p.path)}`;
-	if (p.glob) line += ` (${clip(p.glob, 22)})`;
+	// Part budgets are loose; STATUS_MAX is what actually bounds the row. They
+	// only decide what survives the clip, so a long glob can't crowd out the
+	// pattern (the one thing worth reading).
+	let line = p.pattern ? `Grep "${clip(p.pattern, 30)}"` : `${capitalise('grep')}`;
+	if (p.path && p.path !== '.') line += ` in ${clip(displayName(p.path), 20)}`;
+	if (p.glob) line += ` (${clip(p.glob, 16)})`;
 
 	const flags = [];
 	if (p.output && p.output !== 'content') flags.push(p.output);
@@ -144,12 +168,13 @@ export function grepStatusLine(parts, { streaming = false, result = null, error 
 	if (p.fixed) flags.push('literal');
 	if (flags.length) line += ` · ${flags.join(' ')}`;
 
-	if (streaming || result == null) return `${line}...`;
+	// The trailing dots double as the "still running" marker, so they come out
+	// of the same budget rather than being appended on top of it.
+	if (streaming || result == null) return fit(line, STATUS_MAX);
 
 	const out = parseGrepResult(result);
-	line += out.noMatch ? ' — no matches' : (out.phrase ? ` — ${out.phrase}` : '');
-	if (out.notes.length) line += ` · ${out.notes.join(' · ')}`;
-	return line;
+	const tail = out.noMatch ? ' — no matches' : (out.phrase ? ` — ${out.phrase}` : '');
+	return fit(line, STATUS_MAX - tail.length) + tail;
 }
 
 /** Pseudo-command shown in the expandable panel, e.g. grep pattern="x" glob=*.js */

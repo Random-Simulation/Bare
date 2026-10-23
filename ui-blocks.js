@@ -28,20 +28,48 @@ function setupLazyToggle(details, block, container) {
 	});
 }
 
+/**
+ * Frame-throttled lazy render, for content that streams token by token.
+ * renderLazyContent rewrites the whole block, so calling it per chunk is
+ * quadratic over a long stream. Coalesce to one write per frame.
+ * The pending flag is per-block on purpose: utils.js scheduleUpdate keeps a
+ * single global flag, which would let an assistant-text update in the same
+ * frame starve the thinking block (and vice versa).
+ */
+export function scheduleLazyRender(block, container) {
+	if (block._renderPending) return;
+	block._renderPending = true;
+	requestAnimationFrame(() => {
+		block._renderPending = false;
+		renderLazyContent(block, container);
+	});
+}
+
 // ═══════════════════════════════════════════════════════════
 // Think Blocks
 // ═══════════════════════════════════════════════════════════
 
 let lastThinkBlock = null;
 
-/** Create a thinking/reasoning block */
-export function createThinkBlock() {
+/**
+ * Create a thinking/reasoning block.
+ *
+ * `live: true` — a block that is streaming right now: start it expanded so
+ * the thinking is readable as it arrives. collapseThinkBlock() folds it back
+ * up when the reasoning ends, so finished blocks still rest collapsed and
+ * cost no DOM. History replay (verbose-mode.js) omits the flag and stays
+ * collapsed exactly as before.
+ */
+export function createThinkBlock({ live = false } = {}) {
 	if (lastThinkBlock) {
 		lastThinkBlock.summary.classList.remove("pulsing");
 	}
 
 	const details = document.createElement("details");
 	details.className = "chat-item think-wrapper";
+	// Set before the element reaches the DOM so no toggle event fires here;
+	// the listener attached below only ever sees genuine open/close changes.
+	details.open = live;
 
 	const summary = document.createElement("summary");
 	summary.textContent = 'Processing...';
@@ -54,13 +82,30 @@ export function createThinkBlock() {
 	const block = {
 		details, summary, content,
 		_rawContent: "",
-		_isOpen: false
+		_isOpen: live, // must mirror details.open — this is the render guard
+		_renderPending: false
 	};
 
 	setupLazyToggle(details, block, content);
 	lastThinkBlock = block;
 
 	return block;
+}
+
+/**
+ * Fold a live thinking block back up once reasoning has finished.
+ *
+ * Sets the state synchronously rather than relying on the toggle event that
+ * `details.open = false` queues: agentic-loop.js reads `_isOpen` right after
+ * to log the block's state, and a pending event would make that read depend
+ * on event timing. The toggle listener still fires afterwards and repeats
+ * the same work — harmless.
+ */
+export function collapseThinkBlock(block) {
+	if (!block || !block.details) return;
+	block.details.open = false;
+	block._isOpen = false;
+	block.content.innerHTML = '';
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -428,7 +473,9 @@ export function completeGenericToolBlock(block, success, output, command = "") {
 	if (success) {
 		const displayName = capitalise(block.toolName);
 		if (block.toolName === "bash") {
-			const truncated = command.length > 50 ? command.substring(0, 50) + "..." : command;
+			// 100 chars after the "bash: $ " prefix — keep in step with trunc()'s
+			// default in ui-registry.js so the running and finished rows match.
+			const truncated = command.length > 100 ? command.substring(0, 100) + "..." : command;
 			block.summary.textContent = `bash: $ ${truncated}`;
 		} else {
 			block.summary.textContent = displayName;

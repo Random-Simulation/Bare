@@ -89,7 +89,7 @@ function fname(path) {
 }
 
 /** Truncate string for display */
-function trunc(s, max = 50) {
+function trunc(s, max = 100) {
 	return s.length > max ? s.substring(0, max) + '...' : s;
 }
 

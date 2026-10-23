@@ -17,7 +17,7 @@ import {
   getBodyExtras,
   getEndpoint
 } from './utils.js';
-import { createThinkBlock, renderLazyContent, completeWriteBlock } from './ui-blocks.js';
+import { createThinkBlock, collapseThinkBlock, scheduleLazyRender, completeWriteBlock } from './ui-blocks.js';
 import { hideQuietStatus, showQuietStatus, logThink, logUserMessage, logAssistantText, logToolCall, logSystemMessage, logErrorMessage } from './verbose-mode.js';
 import { saveHistoryFile, newHistoryId } from './history-store.js';
 
@@ -240,7 +240,7 @@ export async function send({ history, queuedMessages, chat, prompt, stopBtn, tex
         think.summary.textContent = 'Thought Process';
         think.summary.classList.remove('pulsing');
         think.summary.classList.remove('processing');
-        if (think._isOpen) renderLazyContent(think, think.content);
+        collapseThinkBlock(think);
       } else {
         think.details.remove();
         think.details = null;
@@ -302,7 +302,8 @@ export async function send({ history, queuedMessages, chat, prompt, stopBtn, tex
     /* --- create thinking placeholder --- */
     let think = null;
     if (window.__settings?.verbose) {
-      think = createThinkBlock();
+      // live: true — expand while thinking streams, collapse when it stops
+      think = createThinkBlock({ live: true });
       think.details.dataset.order = ++lastOrder;
       chat.appendChild(think.details);
     } else {
@@ -602,7 +603,9 @@ export async function send({ history, queuedMessages, chat, prompt, stopBtn, tex
           hasThinking = true;
           if (think) {
             think._rawContent = thinkText;
-            if (think._isOpen) renderLazyContent(think, think.content);
+            // Throttled to one frame: with the block open by default a write
+            // per reasoning chunk would re-render the entire trace each time.
+            scheduleLazyRender(think, think.content);
           }
           scrollToBottom();
 
@@ -661,7 +664,9 @@ export async function send({ history, queuedMessages, chat, prompt, stopBtn, tex
           think._rawContent = thinkText.trim();
           think.summary.textContent = 'Thought Process';
           think.summary.classList.remove('processing');
-          if (think._isOpen) renderLazyContent(think, think.content);
+          // Reasoning is finished — fold the block back up. Must run before
+          // logThink below: that records _isOpen so history replays collapsed.
+          collapseThinkBlock(think);
         } else {
           think.details.remove();
           think.details = null;
