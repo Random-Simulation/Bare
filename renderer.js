@@ -196,6 +196,75 @@ function addMsg(role, text) {
   return div;
 }
 
+/* ------------------------------------------------------------------ */
+/* Queued prompts — hover-delete                                       */
+/* ------------------------------------------------------------------ */
+/* A message submitted while the agent is generating waits in           */
+/* queuedMessages until the next turn injects it (see agentic-loop.js).  */
+/* Its bubble looks like a sent message, so it carries a `.queued` class */
+/* plus a hover-revealed ✕ that drops it from the queue entirely.       */
+
+const QUEUE_X_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z" fill="none" /><path d="M12 21a9 9 0 0 0 9 -9a9 9 0 0 0 -9 -9a9 9 0 0 0 -9 9a9 9 0 0 0 9 9" /><path d="M8.5 8.5l7 7" /><path d="M8.5 15.5l7 -7" /></svg>`;
+
+/** Remove a queued message: out of the queue AND off the screen. */
+function deleteQueuedMessage(entry) {
+  // Look the index up on click — earlier deletions shift every later index.
+  const i = queuedMessages.indexOf(entry);
+  if (i === -1) {
+    // Already injected into history this turn: it is a sent message now, so
+    // there is nothing in the queue to remove. Just drop the stale controls.
+    entry.el?.remove();
+    return;
+  }
+  queuedMessages.splice(i, 1);
+  entry.el?.remove();
+  // If that was the last queued message the interrupt button must fall back
+  // to the stop button (it only shows while the queue is non-empty).
+  updateButtonVisibility();
+}
+
+/**
+ * Build the bubble for a queued (not yet injected) message.
+ * Unlike addMsg() the text lives in a <span> so the delete button can sit
+ * inline beside it inside the message's own max-width — the 100px side
+ * margins stay empty.
+ */
+function addQueuedMsg(entry) {
+  const div = document.createElement('div');
+  div.className = 'chat-item msg user queued';
+  div.dataset.seq = ++window.__seq;
+  div.dataset.order = ++window.__order;
+
+  const body = document.createElement('span');
+  body.className = 'queued-text';
+  body.textContent = entry.displayText;
+
+  const btn = document.createElement('button');
+  btn.className = 'queued-delete';
+  btn.type = 'button';
+  btn.title = 'Remove from queue';
+  btn.innerHTML = QUEUE_X_SVG;
+  btn.addEventListener('click', () => deleteQueuedMessage(entry));
+
+  div.append(body, btn);
+  chat.appendChild(div);
+  scrollToBottom();
+  entry.el = div;
+  return div;
+}
+
+/**
+ * Called once the loop has drained the queue: every pending bubble has just
+ * become a real message, so its queued styling and ✕ must go with it.
+ */
+function onQueueDrained() {
+  for (const el of chat.querySelectorAll('.msg.user.queued')) {
+    el.classList.remove('queued');
+    el.querySelector('.queued-delete')?.remove();
+  }
+  updateButtonVisibility();
+}
+
 function submitPrompt() {
   // Block sending if no workDir has been chosen
   if (!isStreaming && !window.__settings?.workDir) {
@@ -219,8 +288,9 @@ function submitPrompt() {
     // Queue the message: it is injected at the start of the next LLM turn.
     // The interrupt button (shown in place of the stop button) lets the user
     // send it immediately if they don't want to wait.
-    queuedMessages.push({ text: fullText, displayText, images });
-    addMsg('user', displayText);
+    const entry = { text: fullText, displayText, images };
+    queuedMessages.push(entry);
+    addQueuedMsg(entry);
     prompt.value = '';
     prompt.style.height = 'auto';
     updateButtonVisibility();
@@ -244,7 +314,7 @@ function submitPrompt() {
       requestStop,
       scrollToBottom,
       addMsg,
-      onQueueDrained: updateButtonVisibility,
+      onQueueDrained,
     }).catch(err => {
       console.error('Uncaught error in agentic loop:', err);
       isStreaming = false;

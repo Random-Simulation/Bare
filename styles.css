@@ -431,6 +431,52 @@ body {
   white-space: pre-wrap;
 }
 
+/* ═══════════════════════════════════
+   Queued prompts (submitted while the agent is generating)
+   Waiting in queuedMessages for the next turn to inject them. Italics mark
+   them as not-yet-sent (the .queued class is dropped on injection, so the
+   text returns to normal); the ✕ drops one from the queue.
+   ═══════════════════════════════════ */
+
+.msg.user.queued {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-style: italic;
+}
+
+/* Text takes the remaining width; min-width:0 lets it wrap instead of
+   pushing the ✕ out of the message's own max-width. */
+.queued-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.queued-delete {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: none;
+  padding: 0;
+  color: var(--text-tert);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s, color 0.15s;
+  outline: none;
+}
+
+/* Revealed on hover (also on keyboard focus, for reachability). */
+.msg.user.queued:hover .queued-delete,
+.msg.user.queued:focus-within .queued-delete {
+  opacity: 1;
+}
+
+.queued-delete:hover {
+  color: var(--icon-hover);
+}
+
 .msg.ai {
   align-self: flex-start;
   color: var(--text);
@@ -895,7 +941,7 @@ kbd.shortcut-badge {
 #prompt-wrapper {
   position: relative;
   width: 100%;
-  max-width: 500px;
+  max-width: 600px;
   background: var(--surface);
   border-radius: 24px;
   transition: background 0.15s ease;

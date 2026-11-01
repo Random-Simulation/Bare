@@ -62,7 +62,11 @@ export async function getSystemPrompt() {
 - Work neatly - generally keep files <500 lines, single-purpose in big projects
 - Batch independent tool calls
 - To instantly add a new tool: read the template at {{TOOL_TEMPLATE_PATH}}
-- For Math use $/$ KaTeX with LaTeX syntax for all equations
+- For Math use KaTeX with LaTeX syntax: $...$ for inline maths,
+  and $$...$$ each on their own line (blank line before and after) for display maths.
+  Never use $ for currency in prose - spell it out ("5 USD", "a 5-dollar
+  fee"): an unmatched $ swallows whole sentences into a maths span.
+  In prose write percentages as words ("30 percent"); inside maths use \%.
 - On task completion: brief summary, then call finish_task`;
 
 	if (safetyRules.length > 0) {

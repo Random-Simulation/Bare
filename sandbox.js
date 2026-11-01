@@ -131,10 +131,31 @@ function checkPath(filePath) {
 	return null;
 }
 
+/** Escape a literal string so it can be compiled into a RegExp. */
+function escRe(s) { return s.replace(/[.*+?^${}()|[]\\]/g, '\\$&'); }
+
 /**
- * Check a bash command string against blocked paths.
- * Returns an error message string if blocked, or null if allowed.
+ * Does this command actually *reference* the path, or merely contain its
+ * letters inside a longer word?
+ *
+ * A plain substring test blocked `node -e "print(process.env.HOME)"` and
+ * `python -c "import os; print(os.environ)"`, because both contain the four
+ * characters of '.env'. Each false hit costs a full agent turn (the tool call
+ * is refused, the model reads the refusal, then re-plans), so the check must
+ * look at where the path starts, not just that it appears.
+ *
+ * A hit counts only when the path begins at a token boundary: start of string,
+ * whitespace, a quote, a path separator or '='. 'process.env' and 'os.environ'
+ * fail that test ('.' preceded by a word character), while '.env', './.env',
+ * 'src/.env', 'C:\\proj\\.env' and '--file=.env' all still match, so the real
+ * vector is unchanged.
+ *
+ * The needle keeps its own trailing separator ('.git/' needs one), so only the
+ * leading boundary is asserted.
  */
+function referencesPath(haystack, needle) {
+	return new RegExp('(?<![\\w])' + escRe(needle), 'i').test(haystack);
+}
 function checkCommand(command) {
 	const r = rules || load();
 	const normalized = normalize(command);
@@ -163,7 +184,7 @@ function checkCommand(command) {
 
 	// protectedPaths: block unless the command is purely read-only
 	for (const p of r.protectedPaths) {
-		if (!isReadOnlyCommand && normalized.includes(normalize(p))) {
+		if (!isReadOnlyCommand && referencesPath(normalized, normalize(p))) {
 			return `Blocked: command targets protected path '${p}'`;
 		}
 	}
