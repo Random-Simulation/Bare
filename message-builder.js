@@ -43,9 +43,18 @@ export function parseImageMarker(content) {
 // Message Building
 // ═══════════════════════════════════════════════════════════
 
-/** Dynamic tool list for system prompt generation */
-let _currentTools = [];
-export function setTools(tools) { _currentTools = tools; }
+/** Copy a history message for the wire: drops harness-internal bookkeeping
+ *  fields (_skeleton, _synthetic, _handoff, _isContextSeparator, _elidedCount,
+ *  _handoffRequest) and display-only attachments, which strict chat templates
+ *  reject as unexpected properties. */
+function toWire(msg) {
+	const out = {};
+	for (const [k, v] of Object.entries(msg)) {
+		if (k.startsWith('_') || k === 'images') continue;
+		out[k] = v;
+	}
+	return out;
+}
 
 // ═══════════════════════════════════════════════════════════
 // Stream Finalization
@@ -245,16 +254,11 @@ function extractReasoningFromContent(content) {
 // ═══════════════════════════════════════════════════════════
 
 export async function buildMessages(history) {
-	const toolList = _currentTools.map(t => {
-		const fn = t.function;
-		return `- ${fn.name}: ${fn.description}`;
-	}).join('\n');
-
+	// Tools travel only in the native `tools` request param — the chat template
+	// renders names, descriptions and schemas from it once. Appending a prose
+	// "## Available Tools" list here duplicated that at +452 tok per request
+	// (23.6% of all tool tokens; see tests/tool-duplication.audit.js).
 	let base = await getSystemPrompt();
-
-	if (toolList) {
-		base = `${base}\n\n## Available Tools\nYou have the following tools available:\n${toolList}`;
-	}
 
 	// Inject the absolute path to the tool plugin template
 	if (base.includes('{{TOOL_TEMPLATE_PATH}}')) {
@@ -299,7 +303,7 @@ export async function buildMessages(history) {
 			// Convert image marker to multi-modal tool response
 			const img = parseImageMarker(msg.content);
 			if (!img) {
-				messages.push(msg); // fallback: send as-is
+				messages.push(toWire(msg)); // fallback: send as-is
 				continue;
 			}
 			messages.push({
@@ -323,7 +327,7 @@ export async function buildMessages(history) {
 				],
 			});
 		} else {
-			messages.push(msg);
+			messages.push(toWire(msg));
 		}
 	}
 

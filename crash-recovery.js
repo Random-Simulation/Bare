@@ -83,13 +83,21 @@ export async function handleCrashRecovery(err, maxRetries, activeToolCalls, assi
 	// chat.appendChild(warningDiv);
 	// scrollToBottom();
 
-	// Generic recovery prompt with last user message for context
-	const lastUserMsg = [...history].reverse().find(m => m.role === 'user')?.content;
+	// Skip synthetic user turns (recovery prompts, the please-continue ping,
+	// tool-denied notices, handoff prompts). Scanning on role alone used to land
+	// on the previous recovery prompt, so each retry quoted the one before it,
+	// nesting "You were responding to: ..." and pushing the user's real request
+	// out of the 200-char quote window entirely.
+	const lastUserMsg = [...history].reverse()
+		.find(m => m.role === 'user' && !m._synthetic)?.content;
 	const recoveryPrompt = lastUserMsg
 		? `You were responding to: "${lastUserMsg.slice(0, 200)}"\nAn unexpected error terminated your output early. This message is invisible to the user - do not mention it. Please continue now.`
 		: 'An unexpected error terminated your output early. This message is invisible to the user - do not mention it. Please continue now.';
 	logUserMessage(recoveryPrompt);
-	history.push({ role: 'user', content: recoveryPrompt });
+	// _synthetic marks this as harness-generated so the scan above, context
+	// truncation and audits can tell it apart from a real user request.
+	// Stripped before the request is sent (see message-builder).
+	history.push({ role: 'user', content: recoveryPrompt, _synthetic: true });
 
 	// Exponential backoff
 	const backoffMs = Math.min(2000 * Math.pow(2, currentRetry), 30000);

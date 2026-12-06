@@ -20,7 +20,7 @@ import { REASONING_TAGS } from './utils.js';
  * Maintains state across calls via `state` object so partial tags spanning chunks work.
  *
  * @param {string} text - Incoming content chunk
- * @param {{ inReasoning: boolean }} state - Persistent state
+ * @param {{ inReasoning: boolean, turnStart: boolean, serverReasoning: boolean }} state
  * @yields {type: 'reasoning'|'content', text: string}
  */
 function* splitReasoningFromContent(text, state) {
@@ -36,6 +36,8 @@ function* splitReasoningFromContent(text, state) {
 				}
 				// Everything after the close tag is content
 				state.inReasoning = false;
+				// Closing a genuine block consumed the turn start too.
+				state.turnStart = false;
 				const remaining = text.slice(closeIdx + tag.close.length);
 				if (remaining.length > 0) {
 					// Recursively process remaining content (could have another open tag)
@@ -49,31 +51,50 @@ function* splitReasoningFromContent(text, state) {
 		return;
 	}
 
-	// We're in content mode — look for an open reasoning tag
-	// Find the earliest open tag across all formats
+	// We're in content mode — look for an open reasoning tag.
+	//
+	// Only honour an OPEN tag while we are still at the very start of the
+	// assistant turn. A tag anywhere else is the model *quoting* the token in
+	// prose, and honouring it used to flip the parser into reasoning mode for
+	// the rest of the stream: every remaining word was reclassified as
+	// thinking, the turn ended with visible text but empty assistantText, and
+	// the loop then injected a bogus "an unexpected error occurred" user
+	// message (see crash-recovery for the other half of that path).
+	if (!state.turnStart) {
+		if (text.length > 0) yield { type: 'content', text };
+		return;
+	}
+	// Anchor the open tag at the very start of the turn (after any leading
+	// whitespace). Anchoring is the whole point of the fix.
+	const lead = /^[ \t\r\n]*/.exec(text)[0].length;
 	let earliestOpen = -1;
 	let earliestTag = null;
-	for (const tag of REASONING_TAGS) {
-		const idx = text.indexOf(tag.open);
-		if (idx !== -1 && (earliestOpen === -1 || idx < earliestOpen)) {
-			earliestOpen = idx;
-			earliestTag = tag;
+	if (state.turnStart) {
+		for (const tag of REASONING_TAGS) {
+			if (text.startsWith(tag.open, lead)) {
+				earliestOpen = lead;
+				earliestTag = tag;
+				break;
+			}
 		}
 	}
 
 	if (earliestOpen === -1) {
-		// No reasoning tag found — entire chunk is content
+		// No reasoning tag at the turn start — ordinary content.
 		if (text.length > 0) yield { type: 'content', text };
+		// Once real (non-whitespace) text exists, no later open tag can count.
+		if (text.length > lead) state.turnStart = false;
 		return;
 	}
 
-	// Content before the open tag
-	if (earliestOpen > 0) {
-		yield { type: 'content', text: text.slice(0, earliestOpen) };
-	}
+	// Whitespace before a genuine open tag is dropped, matching the old
+	// behaviour of skipping the newline that follows the tag.
 
 	// Switch to reasoning mode and process the rest
 	state.inReasoning = true;
+	// Everything from here on is mid-message: an open tag appearing later is
+	// quoted prose, never a real reasoning block (see isTurnStart).
+	state.turnStart = false;
 	const afterOpen = text.slice(earliestOpen + earliestTag.open.length);
 	// Skip optional newline after open tag
 	let contentStart = 0;
@@ -89,7 +110,7 @@ export async function* parseSSE(body) {
 	let buffer = '';
 	let finishReason = null;
 	// State for client-side reasoning detection (when server leaks tags into content)
-	const reasoningState = { inReasoning: false };
+	const reasoningState = { inReasoning: false, turnStart: true, serverReasoning: false };
 
 	while (true) {
 		const { done, value } = await reader.read();
@@ -128,14 +149,22 @@ export async function* parseSSE(body) {
 			// ── 1. Server-provided reasoning (reasoning_content / reasoning field) ──
 			if (delta.reasoning_content || delta.reasoning) {
 				const reasoningText = delta.reasoning_content || delta.reasoning;
+				reasoningState.serverReasoning = true;
 				yield { type: 'reasoning', text: reasoningText };
 			}
 
 			// ── 2. Content — split out leaked reasoning tags ──
 			if (delta.content) {
-				// Feed content through the reasoning splitter
-				for (const chunk of splitReasoningFromContent(delta.content, reasoningState)) {
-					yield chunk;
+				// When the server already delivers reasoning out-of-band there is
+				// nothing for the splitter to rescue, and a quoted tag in prose
+				// would only do damage — pass content through untouched.
+				if (reasoningState.serverReasoning) {
+					yield { type: 'content', text: delta.content };
+				} else {
+					// Feed content through the reasoning splitter
+					for (const chunk of splitReasoningFromContent(delta.content, reasoningState)) {
+						yield chunk;
+					}
 				}
 			}
 

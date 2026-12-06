@@ -26,7 +26,7 @@ import { saveHistoryFile, newHistoryId } from './history-store.js';
    what gets stored in the event log for re-rendering. fullText (if
    provided) is the agent-facing text containing attachment content.
 /* ------------------------------------------------------------------ */
-import { buildMessages, setTools, detectParserBug, finalizeToolCalls } from './message-builder.js';
+import { buildMessages, detectParserBug, finalizeToolCalls } from './message-builder.js';
 import { truncateContextIfNeeded, resetTruncationState } from './context-truncation.js';
 import { handleCrashRecovery, salvagePartialAssistant } from './crash-recovery.js';
 import UIRegistry, { GENERIC_HANDLER } from './ui-registry.js';
@@ -40,7 +40,6 @@ let tools = [];
 
 export async function loadTools() {
   tools = await window.electron.invoke('tools:get-schemas');
-  setTools(tools);
 }
 
 /* ------------------------------------------------------------------ */
@@ -96,7 +95,7 @@ async function performHandoff(history, chat, scrollToBottom) {
   // Push the handoff prompt so it is included in the request.
   // System prompt and tools are unchanged — this keeps the KV cache warm
   // so only the new user message tokens are processed (fast path).
-  history.push({ role: 'user', content: handoffPrompt, _handoffRequest: true });
+  history.push({ role: 'user', content: handoffPrompt, _handoffRequest: true, _synthetic: true });
 
   try {
     const messages = await buildMessages(history);
@@ -849,7 +848,7 @@ export async function send({ history, queuedMessages, chat, prompt, stopBtn, tex
 
         /* --- safeguard: only thinking, no real content — reprompt to continue --- */
         if (!assistantText.trim()) {
-          history.push({ role: 'user', content: 'An unexpected error occurred which stopped your output. Please continue.' });
+          history.push({ role: 'user', content: 'An unexpected error occurred which stopped your output. Please continue.', _synthetic: true });
           continue;
         }
 
@@ -875,7 +874,7 @@ export async function send({ history, queuedMessages, chat, prompt, stopBtn, tex
         }
         // Push a user message informing Bare the tool was denied by the user
         const sysMsg = `Denied: ${err.message} (user declined permission)`;
-        history.push({ role: 'user', content: `Tool call denied by the user: ${err.message}. Please mention this to the user and ask how they want to proceed.` });
+        history.push({ role: 'user', content: `Tool call denied by the user: ${err.message}. Please mention this to the user and ask how they want to proceed.`, _synthetic: true });
         logSystemMessage(sysMsg);
         addMsg('system', sysMsg);
         continue;
