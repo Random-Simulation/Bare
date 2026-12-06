@@ -170,6 +170,81 @@ export function getBodyExtras() {
 
 export function getEndpoint() { return '/v1/chat/completions'; }
 
+/* ------------------------------------------------------------------ */
+/* Model list helpers                                                 */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Model id → dropdown label: strip a genuine file extension and any path.
+ * Handles both paths (e.g. C:\\path\\to\\model.gguf → "model") and plain
+ * names (e.g. llama-3.2-1b → llama-3.2-1b).
+ *
+ * The extension test is deliberately narrow — 2 to 8 alphanumerics, since a
+ * looser one mangles real ids: "qwen3.8-flash-next-unsloth-ud-iq3_xxs" used
+ * to render as "qwen3" and "llama-3.2-1b" as "llama-3", because
+ * /\.[^.]+$/ treated ".8-flash-next-…" as an extension.
+ */
+export function modelDisplayName(id) {
+	if (typeof id !== 'string') return '';
+	const base = id.split(/[\\/]/).pop();            // last path segment
+	const stripped = base.replace(/\.[A-Za-z0-9]{2,8}$/, '');
+	return stripped || base;                          // never label with an empty string
+}
+
+/**
+ * Raw /v1/models `data` array → one dropdown item per MODEL.
+ *
+ * Strata answers /v1/models with one entry PER ALIAS (serve/server.py), so a
+ * single loaded model can arrive as several ids, the extras carrying
+ * `alias_of` pointing at the canonical one. Rendering every entry put a
+ * near-duplicate second row beside the real model in the model menu, so drop
+ * alias entries — unless a model only ever appears as an alias, in which case
+ * keep it rather than offering nothing. Every id the server will accept for a
+ * model is still collected into `aliases`, so a selection saved under an
+ * alias keeps working (see resolveModelId).
+ *
+ * Returns [{ value, label, aliases }] — the shape populateCustomSelect wants.
+ */
+export function canonicalModelList(models) {
+	const raw = (Array.isArray(models) ? models : []).filter(m => m && typeof m.id === 'string');
+	const ids = new Set(raw.map(m => m.id));
+	const primary = raw.filter(m => !m.alias_of || m.alias_of === m.id || !ids.has(m.alias_of));
+	// Cyclic / self-referential alias_of chains would leave nothing to show.
+	const chosen = primary.length ? primary : raw;
+	return chosen.map(m => {
+		const key = m.alias_of || m.id;
+		const aliases = new Set(Array.isArray(m.aliases) ? m.aliases : []);
+		// Keep the canonical id accepted even in the case where only the alias
+		// row survived above — the server always lists the model itself.
+		if (m.alias_of) aliases.add(m.alias_of);
+		for (const other of raw) {
+			if ((other.alias_of || other.id) === key) aliases.add(other.id);
+		}
+		return { value: m.id, label: modelDisplayName(m.id), aliases };
+	});
+}
+
+/**
+ * Map a wanted model id onto one of the given items, or null if none matches.
+ * Matches exactly, then case-insensitively, then through a server-side alias.
+ *
+ * Worth getting right rather than ignoring: since #6621 Strata's check_model()
+ * rejects any id shaped like a Strata catalog id ("qwen3.8-flash-next-…",
+ * "inkling-2-mini-…", "hy4-flash-…") that is not the loaded model, so
+ * replaying an id saved before a rename or pack swap fails every request with
+ * 404 model_not_found instead of being served by whatever is loaded.
+ */
+export function resolveModelId(wanted, items) {
+	const want = String(wanted ?? '').trim();
+	if (!want || !Array.isArray(items) || items.length === 0) return null;
+	const fold = want.toLowerCase();
+	const hit =
+		items.find(i => i.value === want) ||
+		items.find(i => i.value.toLowerCase() === fold) ||
+		items.find(i => Array.from(i.aliases || []).some(a => a === want || a.toLowerCase() === fold));
+	return hit ? hit.value : null;
+}
+
 /**
  * Optional llama.cpp slot pinning (advanced setting, "Slot" in Settings).
  * When set, every request carries `id_slot` and the llama.cpp server is

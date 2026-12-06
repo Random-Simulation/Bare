@@ -2,6 +2,8 @@
 /* Auto-detect local AI servers on common ports                       */
 /* ------------------------------------------------------------------ */
 
+import { canonicalModelList, resolveModelId } from './utils.js';
+
 /**
  * Server profiles — each probes /v1/models (OpenAI-compatible).
  * Priority order for auto-selection when multiple are found.
@@ -20,13 +22,6 @@ const DEFAULT_HOST = '127.0.0.1';
 const PROBE_TIMEOUT = 1000;
 
 /* ------------------------------------------------------------------ */
-/** Strip path/extension from model id for display */
-function modelName(id) {
-	const base = id.split(/[\\/]/).pop();
-	return base.replace(/\.[^.]+$/, '');
-}
-
-/* ------------------------------------------------------------------ */
 /**
  * Probe a single host:port for /v1/models.
  * Returns { type, port, models } or null.
@@ -41,12 +36,9 @@ async function probeOne(type, host, port) {
 		if (!res.ok) return null;
 
 		const data = await res.json();
-		const models = (data.data || []).map(m => ({
-			value: m.id,
-			label: modelName(m.id),
-		}));
-
-		return { type, port, models };
+		// Collapse Strata's per-alias entries to one row per model, so an
+		// auto-detected server can't pre-fill the menu with a duplicate.
+		return { type, port, models: canonicalModelList(data.data) };
 	} catch {
 		return null;
 	}
@@ -107,10 +99,13 @@ export async function detectServerAndApply(host = DEFAULT_HOST) {
 		window.__settings.serverPort = String(chosen.port);
 
 		// Auto-select first model if none saved, or if saved model isn't in list
+		// (a saved alias still counts as available: resolveModelId follows it)
 		const currentModel = window.__settings.model;
-		const modelStillAvailable = chosen.models.some(m => m.value === currentModel);
-		if (!currentModel || !modelStillAvailable) {
-			window.__settings.model = chosen.models[0].value;
+		const resolved = resolveModelId(currentModel, chosen.models);
+		if (!resolved) {
+			window.__settings.model = chosen.models[0]?.value ?? '';
+		} else {
+			window.__settings.model = resolved;
 		}
 
 		// Sync UI — this is safe to call even when settings panel is closed

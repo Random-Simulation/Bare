@@ -1,4 +1,4 @@
-import { friendlyError, getApiUrl, getApiHeaders } from './utils.js';
+import { friendlyError, getApiUrl, getApiHeaders, canonicalModelList, resolveModelId, modelDisplayName } from './utils.js';
 import { applyVerboseMode, initToolLog } from './verbose-mode.js';
 
 /* ------------------------------------------------------------------ */
@@ -252,17 +252,27 @@ function readSettingsFromUI() {
 }
 
 /* ------------------------------------------------------------------ */
-/* Model name helper — strip path and extension, keep base filename   */
-/* ------------------------------------------------------------------ */
-function modelName(id) {
-	// Handle both paths (e.g. /path/to/model.gguf) and plain names (e.g. llama-3.2-1b)
-	const base = id.split(/[\\/]/).pop();          // last path segment
-	return base.replace(/\.[^.]+$/, '');             // strip extension
-}
-
-/* ------------------------------------------------------------------ */
 /* Populate model dropdown from API response                          */
 /* ------------------------------------------------------------------ */
+
+/**
+ * Persist just the model id, and only when it actually changed.
+ *
+ * `settings:save` overwrites the whole file, so merge onto the copy on disk
+ * rather than window.__settings: populateModels() runs whenever the panel
+ * opens, and the panel may be holding edits the user has not saved yet.
+ */
+async function persistModelSelection(model) {
+	try {
+		const saved = await window.electron.invoke('settings:load');
+		if (saved && saved.model === model) return;
+		await window.electron.invoke('settings:save', { ...(saved || window.__settings), model });
+		console.log('[settings] model id repaired and saved:', model);
+	} catch (e) {
+		console.warn('[settings] could not persist repaired model id:', e.message);
+	}
+}
+
 async function populateModels(showStatusMsg = false) {
 	readSettingsFromUI();
 	const url = getApiUrl();
@@ -277,23 +287,42 @@ async function populateModels(showStatusMsg = false) {
 		if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
 		const data = await res.json();
-		const models = data.data || [];
-
-		// Populate model dropdown
-		const modelItems = models.map(m => ({ value: m.id, label: modelName(m.id) }));
+		// One row per model: Strata lists every alias as its own entry, with
+		// `alias_of` naming the canonical id (utils.js canonicalModelList).
+		const modelItems = canonicalModelList(data.data);
 		populateCustomSelect('model', modelItems);
 
-		if (models.length === 0) {
+		if (modelItems.length === 0) {
 			if (showStatusMsg) showStatus(`✅ Connected — no models loaded`, 'success');
 			// Reset label to placeholder
 			const modelBtn = document.querySelector('.custom-select-btn[data-select="model"]');
 			if (modelBtn) modelBtn.querySelector('.custom-select-label').textContent = 'Select model';
 		} else {
-			// Restore previously selected model if it exists
-			if (window.__settings.model && modelItems.some(m => m.value === window.__settings.model)) {
-				setCustomSelectValue('model', window.__settings.model);
+			// Repair the selection against what this server actually serves.
+			// Keep it if the id still resolves (directly or via an alias);
+			// otherwise adopt the loaded model. Leaving the old id in place is
+			// no longer harmless — Strata #6621 404s a catalog-shaped id for a
+			// model that isn't loaded, which reads to the user as a stream that
+			// never starts. Also refreshes a label that would otherwise keep
+			// naming a model the list no longer contains.
+			const stale = window.__settings.model;
+			const resolved = resolveModelId(stale, modelItems);
+			const effective = resolved ?? modelItems[0].value;
+			window.__settings.model = effective;
+			setCustomSelectValue('model', effective);
+
+			if (resolved) {
+				if (showStatusMsg) showStatus(`✅ Connected — ${modelItems.length} model${modelItems.length > 1 ? 's' : ''} available`, 'success');
+			} else {
+				// Nothing saved is served here — adopt the loaded model and say so,
+				// rather than failing every later request behind an empty stream.
+				persistModelSelection(effective);
+				if (showStatusMsg) {
+					showStatus(stale
+						? `⚠ “${modelDisplayName(stale)}” isn’t served here — switched to “${modelDisplayName(effective)}”`
+						: `✅ Connected — selected “${modelDisplayName(effective)}”`, stale ? 'error' : '');
+				}
 			}
-			if (showStatusMsg) showStatus(`✅ Connected — ${models.length} model${models.length > 1 ? 's' : ''} available`, 'success');
 		}
 	} catch (err) {
 		if (showStatusMsg) showStatus(`❌ ${friendlyError(err)}`, 'error');
