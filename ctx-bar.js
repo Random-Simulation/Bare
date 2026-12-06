@@ -63,8 +63,31 @@ async function pollContext() {
 		if (!res.ok) return;
 		const allSlots = await res.json();
 
+		// Detect the server's slot format before anything else: it decides whether
+		// slot pinning is even meaningful (see below).
+		// Strata-style /slots: has n_ctx but no per-slot token fields.
+		// llamacpp always includes n_prompt_tokens/n_predicted (even at 0);
+		// Strata omits these fields entirely.
+		const hasTokenData = allSlots.some(s =>
+			'n_prompt_tokens' in s || 'n_predicted' in s ||
+			'n_decoded' in s || 'next_token' in s);
+
+		// Basalt-style /slots: rows carry ctx_used — the KV cells the slot holds,
+		// correct while decoding and while idle (the radix cache keeps a finished
+		// conversation's context, including prefixes orphaned by truncation).
+		// Basalt names its fields differently from llamacpp, so hasTokenData is
+		// false; without this branch the bar would fall to the Strata path below
+		// and under-report: /status shows only the last request's prompt+generation,
+		// missing everything the cache keeps holding after the request ends.
+		//
+		// Basalt also ignores id_slot: the engine places requests itself and keeps
+		// a conversation on the slot whose K/V it already holds. A pinned slot id
+		// can therefore never be the slot our conversation runs on, so the pin is
+		// skipped here — honouring it would shade a slot the server never assigns.
+		const hasCtxUsed = !hasTokenData && allSlots.some(s => 'ctx_used' in s);
+
 		const pinned = getPinnedSlotId();
-		let slots = pinned !== null
+		let slots = (pinned !== null && !hasCtxUsed)
 			? allSlots.filter((s) => s.id === pinned)
 			: allSlots;
 		// If a pinned slot is set but not present on this server (stale
@@ -74,13 +97,6 @@ async function pollContext() {
 		if (slots.length === 0) slots = allSlots;
 		if (slots.length === 0) return;
 
-		// Detect Strata-style /slots: has n_ctx but no per-slot token fields.
-		// llamacpp always includes n_prompt_tokens/n_predicted (even at 0);
-		// Strata omits these fields entirely.
-		const hasTokenData = allSlots.some(s =>
-			'n_prompt_tokens' in s || 'n_predicted' in s ||
-			'n_decoded' in s || 'next_token' in s);
-
 		let used = 0;
 		let max = 0;
 
@@ -89,6 +105,22 @@ async function pollContext() {
 			for (const slot of slots) {
 				const decodedTokens = slot.next_token?.[0]?.n_decoded ?? slot.n_decoded ?? slot.n_predicted ?? 0;
 				used += (slot.n_prompt_tokens || 0) + decodedTokens;
+				max = Math.max(max, slot.n_ctx || 0);
+			}
+		} else if (hasCtxUsed) {
+			// Basalt path. A slot's ctx_used already contains every cached prefix
+			// it matched — an idle slot's held conversation prefix, an active slot's
+			// request prompt+generation — and Basalt keeps one shared prefix cache,
+			// so the same cells surface under several slots at once: an old slot's
+			// hold while its conversation migrates, or a cancelled request still
+			// reporting while its replacement runs. Summing across slots counts
+			// those shared cells repeatedly (observed 2x spikes: ~78K+~78K during a
+			// migration, 89.7K+90.7K when a cancelled request overlapped its
+			// replacement). The conversation's true occupancy is the largest single
+			// slot's count, so take the max — equal to the sum whenever one slot
+			// carries the context, which is the normal single-chat case.
+			for (const slot of slots) {
+				used = Math.max(used, slot.ctx_used || 0);
 				max = Math.max(max, slot.n_ctx || 0);
 			}
 		} else {
