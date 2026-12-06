@@ -132,7 +132,12 @@ function checkPath(filePath) {
 }
 
 /** Escape a literal string so it can be compiled into a RegExp. */
-function escRe(s) { return s.replace(/[.*+?^${}()|[]\\]/g, '\\$&'); }
+// The `]` inside the class must be escaped (or placed first): written as
+// `[.*+?^${}()|[]\\]` the class ends at that `]`, so `.` `*` `+` `?` `^` `$` `{` `}`
+// `(` `)` `|` and `[` are NOT escaped and the trailing `\\]` is read as a separate
+// alternation. The needles then compile as wildcards - `'.env'` became `.env`, which
+// matches any character followed by "env" and blocked `d['env']`, `"env"`, `$env:`.
+function escRe(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 
 /**
  * Does this command actually *reference* the path, or merely contain its
