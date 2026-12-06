@@ -32,3 +32,8 @@ ehthumbs.db
 .vscode/
 .idea/
 tests/
+
+# Scratch / one-off probes
+__pycache__/
+tmp-*
+tmp_*/
