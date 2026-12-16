@@ -115,6 +115,17 @@ module.exports = {
 			const binary = fs.readFileSync(fullPath);
 			const base64 = binary.toString('base64');
 			const fname = path.basename(args.path);
+			// Sanity cap only: image markers are exempt from truncateToolOutput's
+			// char budget (a mid-base64 cut produces an invalid data URL), so
+			// refuse pathological files here instead — an honest error the agent
+			// can act on, rather than a payload the server may reject.
+			// 8M base64 chars ≈ 6 MB raw file.
+			const MAX_IMAGE_B64 = 8_000_000;
+			if (base64.length > MAX_IMAGE_B64) {
+				throw new Error(
+					`image too large (${fmtSize(stat.size)}) — downscale it first (e.g. with pngquant or sharp) or read a resized copy.`
+				);
+			}
 			return `__IMAGE__|${fname}|${mimeType}|${base64}`;
 		}
 

@@ -6,6 +6,7 @@ const sandbox = require("./sandbox");
 const { validateToolExecution } = require("./safety");
 const sessions = require("./sessions.cjs");
 const titleGen = require("./title-gen.cjs");
+const executor = require("./executor-host.cjs");
 
 // ============================================================================
 // Constants
@@ -37,6 +38,7 @@ const DEFAULT_SETTINGS = {
 	serverType: 'llamacpp',
 	serverHost: '127.0.0.1',
 	serverPort: '8080',
+	apiKey: '',
 	model: '',
 	theme: 'light',
 	restrictToWorkDir: false,
@@ -239,7 +241,14 @@ console.log('[init] plugins directory:', userPluginsDir);
 
 pluginLoader.loadPlugins();
 
+// Resident executor: tool calls run in a long-lived process instead of on
+// the main thread. Started after plugins are synced so it reads the final
+// Plugins/ dir. Until its pipe is up, tool:execute falls back to the
+// in-process path below, so startup is never blocked on it.
+executor.start(userPluginsDir);
+
 pluginLoader.watchPlugins(() => {
+	executor.reload();
 	if (win && !win.isDestroyed()) {
 		win.webContents.send("tools:changed");
 	}
@@ -293,6 +302,24 @@ ipcMain.handle("tool:execute", async (_event, toolName, args, callId) => {
 
 	const ctrl = new AbortController();
 	if (callId) runningTools.set(callId, { ctrl, toolName });
+
+	// Fast path: run in the resident executor. Returns null when the pipe is
+	// not up yet or has been disabled after repeated failures, in which case
+	// we fall through to the original in-process execution untouched.
+	const remote = executor.run(toolName, args, workDir);
+	if (remote) {
+		try {
+			return await remote;
+		} catch (e) {
+			// A transport failure is not a tool failure — retry locally once so
+			// a dropped pipe costs latency, not a lost turn.
+			if (String(e.message).includes('executor')) {
+				// fall through
+			} else {
+				throw e;
+			}
+		}
+	}
 
 	try {
 		return await plugin.execute(args, {

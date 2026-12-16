@@ -2,6 +2,10 @@
 /* Context bar — tracks KV cache usage via /slots polling             */
 /* ------------------------------------------------------------------ */
 
+// /slots and /status are behind the server's API key when one is set, so the
+// poll has to carry it the same way chat requests do.
+import { getAuthHeaders } from './utils.js';
+
 const promptWrapper = document.getElementById("prompt-wrapper");
 let _ctxToast = null;
 
@@ -59,7 +63,7 @@ function ctxApiUrl() {
 async function pollContext() {
 	if (!isCtxAvailable()) return;
 	try {
-		const res = await fetch(ctxApiUrl() + "/slots", { cache: "no-store" });
+		const res = await fetch(ctxApiUrl() + "/slots", { cache: "no-store", headers: getAuthHeaders() });
 		if (!res.ok) return;
 		const allSlots = await res.json();
 
@@ -129,7 +133,7 @@ async function pollContext() {
 				max = Math.max(max, slot.n_ctx || 0);
 			}
 			if (max === 0) return;
-			const statusRes = await fetch(ctxApiUrl() + "/status", { cache: "no-store" });
+			const statusRes = await fetch(ctxApiUrl() + "/status", { cache: "no-store", headers: getAuthHeaders() });
 			if (statusRes.ok) {
 				const st = await statusRes.json();
 				if (st.busy) {

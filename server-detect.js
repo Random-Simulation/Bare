@@ -2,7 +2,7 @@
 /* Auto-detect local AI servers on common ports                       */
 /* ------------------------------------------------------------------ */
 
-import { canonicalModelList, resolveModelId } from './utils.js';
+import { canonicalModelList, resolveModelId, getAuthHeaders } from './utils.js';
 
 /**
  * Server profiles — each probes /v1/models (OpenAI-compatible).
@@ -31,7 +31,7 @@ async function probeOne(type, host, port) {
 		const url = `http://${host}:${port}/v1/models`;
 		const res = await fetch(url, {
 			signal: AbortSignal.timeout(PROBE_TIMEOUT),
-			headers: { 'Content-Type': 'application/json' },
+			headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
 		});
 		if (!res.ok) return null;
 

@@ -13,6 +13,7 @@ import {
   extractPartialValue,
   getApiUrl,
   getApiHeaders,
+  authHint,
   getModelParam,
   getBodyExtras,
   getEndpoint
@@ -119,7 +120,7 @@ async function performHandoff(history, chat, scrollToBottom) {
 
     if (!res.ok) {
       const errBody = await res.text().catch(() => '');
-      throw new Error(`Handoff request failed: ${res.status} ${errBody}`);
+      throw new Error(`Handoff request failed: ${res.status}${authHint(res.status)} ${errBody}`);
     }
 
     // Stream the handoff message into the UI as a visible agent message
@@ -479,7 +480,7 @@ export async function send({ history, queuedMessages, chat, prompt, stopBtn, tex
       if (!res.ok) {
         const errorBody = await res.text().catch(() => '');
         throw new Error(
-          `Server error ${res.status} (${res.statusText})${errorBody ? ' — ' + errorBody.trim() : ''}`
+          `Server error ${res.status} (${res.statusText})${authHint(res.status)}${errorBody ? ' — ' + errorBody.trim() : ''}`
         );
       }
 

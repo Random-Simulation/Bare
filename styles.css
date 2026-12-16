@@ -1211,7 +1211,7 @@ kbd.shortcut-badge {
 
 #settings-modal {
   width: 66.6667vw;
-  height: 82vh;
+  height: 85vh;
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 12px;

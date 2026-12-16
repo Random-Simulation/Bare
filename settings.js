@@ -8,6 +8,7 @@ window.__settings = {
 	serverType: 'llamacpp',
 	serverHost: '127.0.0.1',
 	serverPort: '8080',
+	apiKey: '',
 	model: '',
 	theme: 'light',
 	restrictToWorkDir: false,
@@ -26,6 +27,7 @@ window.__settings = {
 const settingsOverlay = document.getElementById('settings-overlay');
 const serverHostInput = document.getElementById('server-host');
 const serverPortInput = document.getElementById('server-port');
+const apiKeyInput = document.getElementById('api-key');
 
 /* ------------------------------------------------------------------ */
 /* Custom Select helper                                               */
@@ -186,6 +188,7 @@ export function applySettingsToUI() {
 	setCustomSelectValue('server-type', window.__settings.serverType || 'llamacpp');
 	serverHostInput.value = window.__settings.serverHost || '127.0.0.1';
 	serverPortInput.value = window.__settings.serverPort || '8080';
+	if (apiKeyInput) apiKeyInput.value = window.__settings.apiKey || '';
 	themeToggle.checked = (window.__settings.theme || 'light') === 'dark';
 
 	// Restore model selection if we have one
@@ -228,6 +231,7 @@ function readSettingsFromUI() {
 	window.__settings.serverType = getCustomSelectValue('server-type') || 'llamacpp';
 	window.__settings.serverHost = serverHostInput.value || '127.0.0.1';
 	window.__settings.serverPort = serverPortInput.value || '8080';
+	if (apiKeyInput) window.__settings.apiKey = apiKeyInput.value.trim();
 	window.__settings.model = getCustomSelectValue('model');
 	window.__settings.theme = themeToggle.checked ? 'dark' : 'light';
 	// restrict-to-workdir

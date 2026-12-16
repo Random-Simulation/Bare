@@ -148,8 +148,28 @@ export function getApiUrl() {
 	return `http://${host}:${port}`;
 }
 
+/** The API key from Settings, '' when none is set. Servers that require one
+ *  (Basalt with --api-key) answer 401 without it. */
+export function getApiKey() {
+	return (window.__settings && window.__settings.apiKey) || '';
+}
+
 export function getApiHeaders() {
-	return { 'Content-Type': 'application/json' };
+	const key = getApiKey();
+	return key
+		? { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` }
+		: { 'Content-Type': 'application/json' };
+}
+
+/** For bodyless GETs (/slots, /status, /v1/models): the auth header alone, {} when no key. */
+export function getAuthHeaders() {
+	const key = getApiKey();
+	return key ? { Authorization: `Bearer ${key}` } : {};
+}
+
+/** A 401 from the server is always the key: say so, rather than a bare status. */
+export function authHint(status) {
+	return status === 401 ? ' — 401: wrong or missing API key (Settings > Connection)' : '';
 }
 
 export function getModelParam() {
@@ -332,6 +352,11 @@ export function buildAssistantContent(text, thinkText) {
 /** Truncate tool output to fit context window, keeping start + end lines */
 export function truncateToolOutput(content, isRead = false) {
 	if (typeof content !== 'string') return content;
+	// Never slice image markers — the payload is base64 and a mid-string cut
+	// (plus a truncation footer) makes the data URL invalid on the server.
+	// (Mirrors the __IMAGE__ exemption in sanitizeToolOutput.) Oversized
+	// images are rejected up-front by plugins/read.js instead.
+	if (content.startsWith('__IMAGE__|')) return content;
 	// Read budget ~125k tokens (≈500k chars at ~4 chars/token). Non-read tools
 	// (bash/grep) get a smaller cap so a stray command can't flood context.
 	const MAX_CHARS = isRead ? 500000 : 40000;

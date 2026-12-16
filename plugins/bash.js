@@ -105,10 +105,37 @@ module.exports = {
 		},
 	},
 	execute: async (args, ctx) => {
+		const rawTimeout = Number(args.timeout);
+		const timeout = (Number.isFinite(rawTimeout) && rawTimeout > 0)
+			? rawTimeout * 1000 : DEFAULT_BASH_TIMEOUT_MS;
+
+		/* ----------------------------------------------------------------
+		 * Warm path — used when hosted by executor.cjs.
+		 *
+		 * The pool is a persistent cmd.exe reading stdin, so a multi-line
+		 * command no longer needs the PowerShell detour that cost 492ms:
+		 * cmd reads stdin line by line, which is exactly the semantics a
+		 * typed multi-line command has, and there is no `cmd /c "..."`
+		 * newline truncation to work around because nothing is passed on a
+		 * command line. cwd and env persist across calls.
+		 *
+		 * Falls through to the cold path below when ctx has no pool, so the
+		 * same plugin file still runs in-process during the transition.
+		 * ---------------------------------------------------------------- */
+		if (ctx && typeof ctx.borrowShell === 'function') {
+			const shell = ctx.borrowShell();
+			const r = await shell.run(args.command, ctx.workDir, timeout);
+			if (r.code === -1) {
+				return `[timeout after ${timeout / 1000}s]`;
+			}
+			const combined = (r.stdout + r.stderr).trim();
+			const truncated = combined.length > MAX_OUTPUT_LENGTH
+				? combined.slice(0, MAX_OUTPUT_LENGTH) + '\n... [truncated]'
+				: combined;
+			return `[exit 0]${truncated ? '\n' + truncated : ''}`;
+		}
+
 		return new Promise((resolve) => {
-			const rawTimeout = Number(args.timeout);
-			const timeout = (Number.isFinite(rawTimeout) && rawTimeout > 0)
-				? rawTimeout * 1000 : DEFAULT_BASH_TIMEOUT_MS;
 			const plan = prepareSpawn(args.command);
 
 			let proc, tmpFile = null;

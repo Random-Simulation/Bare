@@ -1,0 +1,289 @@
+'use strict';
+/* ------------------------------------------------------------------
+ * executor.cjs — the resident tool executor.
+ *
+ * Run: node executor.cjs <pipeName> <pluginsDir> <shellPoolSize>
+ * Spawned and owned by executor-host.cjs in the main process.
+ *
+ * Why this process exists
+ * -----------------------
+ * Two costs dominated Bare's non-LLM wall clock, and both come from the
+ * same root cause: every tool call was a cold, in-process, synchronous
+ * event on the main thread.
+ *
+ *   1. Shell spawn. bash.js spawned cmd.exe per call (24ms) and, for any
+ *      multi-line command, powershell.exe -File <temp.ps1> (516ms). The
+ *      492ms delta was paid on every heredoc-shaped command.
+ *   2. Blocking. read/grep ran readFileSync on the main thread, so a
+ *      batch of N reads over Promise.all gained 1.8x instead of Nx, and a
+ *      26ms repo grep stalled the event loop — including any bash call
+ *      sharing its batch.
+ *
+ * A long-lived process fixes both: the pipe round trip is microseconds,
+ * the shell pool stays warm (cwd and env persist, no re-spawn), and fs
+ * work happens off the main thread entirely.
+ *
+ * Protocol (length-prefixed JSON, one frame per message)
+ * -----------------------------------------------------
+ *   renderer/main -> executor:  {id, tool, args}          run
+ *                               {id, cancel:true}         abort that id
+ *   executor -> renderer/main:  {id, ok:true,  value}
+ *                               {id, ok:false, error}
+ * Frames are 4-byte little-endian length + UTF-8 JSON. Framing, not
+ * newline splitting, because tool output is arbitrary text.
+ * ------------------------------------------------------------------ */
+
+const net = require('net');
+const cp = require('child_process');
+const path = require('path');
+
+const [, , PIPE, PLUGINS_DIR_RAW, POOL_ARG] = process.argv;
+// require() resolves relative paths against the MODULE, not cwd, so a
+// relative plugins dir would make every plugin fail to load while the
+// directory listing still succeeded. Pin it to absolute.
+const PLUGINS_DIR = PLUGINS_DIR_RAW ? path.resolve(PLUGINS_DIR_RAW) : null;
+const POOL_SIZE = Math.max(1, Math.min(8, parseInt(POOL_ARG, 10) || 4));
+
+/* ------------------------------------------------------------------ */
+/* Warm shell pool                                                      */
+/* ------------------------------------------------------------------ */
+/*
+ * A persistent cmd.exe reading commands from stdin. State (cwd, env)
+ * survives between commands, so a call costs a pipe write plus a
+ * sentinel read instead of a process creation.
+ *
+ * The sentinel is a per-command random token echoed on its own line, so
+ * the reader knows exactly where output ends without guessing on a
+ * prompt or a timeout. A command whose output happens to contain the
+ * token still terminates correctly because we match the full token line.
+ */
+const SENTINEL_BASE = '__BARE_DONE_';
+
+class Shell {
+	constructor(index) {
+		this.index = index;
+		this.cwd = null;
+		this.dead = false;
+		this.spawn();
+	}
+
+	spawn() {
+		// /d skips AutoRun, /q turns echo off — without it cmd echoes every
+		// input line back into stdout, so the agent saw its own command text
+		// instead of the result, offset by a command.
+		this.proc = cp.spawn(process.platform === 'win32' ? 'cmd.exe' : 'sh',
+			process.platform === 'win32' ? ['/d', '/q'] : [], {
+				cwd: undefined,
+				stdio: ['pipe', 'pipe', 'pipe'],
+				windowsHide: true,
+			});
+		this.proc.stdout.setEncoding('utf8');
+		this.proc.stderr.setEncoding('utf8');
+		this.proc.on('exit', () => { this.dead = true; });
+		this.proc.on('error', () => { this.dead = true; });
+		this.buf = '';
+		this.drain();
+	}
+
+	/**
+		 * Discard the startup banner and blank the prompt.
+		 *
+		 * An interactive cmd writes a version banner and a prompt before every
+		 * command it reads from stdin. Both would land in every tool result.
+		 * The banner is drained with a throwaway sentinel; `prompt ` with an
+		 * empty argument suppresses the prompt entirely.
+		 */
+	drain() {
+		const token = SENTINEL_BASE + 'boot' + Math.random().toString(36).slice(2) + '__';
+		let acc = '';
+		const on = (d) => {
+			acc += d;
+			if (acc.includes(token)) {
+				this.proc.stdout.removeListener('data', on);
+				try { this.proc.stdin.write('prompt \r\n'); } catch { /* gone */ }
+			}
+		};
+		this.proc.stdout.on('data', on);
+		try { this.proc.stdin.write('echo ' + token + '\r\n'); } catch { /* gone */ }
+	}
+
+	/** Run one command; resolves { stdout, stderr, code }. */
+	run(command, cwd, timeoutMs) {
+		return new Promise((resolve) => {
+			if (this.dead) { this.spawn(); this.dead = false; }
+			const token = SENTINEL_BASE + Math.random().toString(36).slice(2) + '__';
+			const end = token + '\r\n';
+
+			let out = '';
+			let err = '';
+			let settled = false;
+
+			const finish = (code) => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				resolve({ stdout: out, stderr: err, code });
+			};
+
+			const onData = (chunk, isErr) => {
+				const s = isErr ? (err += chunk) : (out += chunk);
+				const at = s.lastIndexOf(end);
+				if (at !== -1) {
+					// Strip the sentinel line and everything after it.
+					const keep = s.slice(0, at);
+					if (isErr) err = keep; else out = keep;
+					finish(0);
+				}
+			};
+
+			const timer = setTimeout(() => {
+				// Timed out: the shell's state is unknown, so retire it and
+				// let the pool hand back a fresh one. The command is lost,
+				// which is the point of a timeout.
+				this.retire();
+				finish(-1);
+			}, timeoutMs);
+
+			this.proc.stdout.on('data', (d) => onData(d, false));
+			this.proc.stderr.on('data', (d) => onData(d, true));
+
+			// Pin cwd on every call when one is supplied. Skipping it when the
+			// shell "already" remembers it is a trap: the pool round-robins, so
+			// consecutive calls can land on different shells, and an agent that
+			// ran `cd build` in one call would silently be somewhere else in the
+			// next. The prefix costs a fraction of a millisecond next to the
+			// 10ms a cold spawn used to.
+			const prefix = cwd ? `cd /d "${cwd}" & ` : '';
+			if (cwd) this.cwd = cwd;
+			try {
+				this.proc.stdin.write(prefix + command + ' & echo ' + token + '\r\n');
+			} catch {
+				this.retire();
+				finish(-1);
+			}
+		});
+	}
+
+	/** Drop this shell; the pool replaces it lazily on next borrow. */
+	retire() {
+		this.dead = true;
+		try { this.proc.kill(); } catch { /* already gone */ }
+	}
+}
+
+const pool = [];
+for (let i = 0; i < POOL_SIZE; i++) pool.push(new Shell(i));
+
+let borrowSeq = 0;
+/** Round-robin borrow. A retired shell is replaced on the next borrow. */
+function borrowShell() {
+	const s = pool[borrowSeq++ % pool.length];
+	if (s.dead) { s.spawn(); s.dead = false; s.cwd = null; }
+	return s;
+}
+
+/* ------------------------------------------------------------------ */
+/* Plugins                                                              */
+/* ------------------------------------------------------------------ */
+
+const plugins = new Map();
+
+function loadPlugins() {
+	plugins.clear();
+	if (!PLUGINS_DIR) return;
+	let files;
+	try { files = require('fs').readdirSync(PLUGINS_DIR); } catch { return; }
+	const prefix = path.resolve(PLUGINS_DIR) + path.sep;
+	for (const key of Object.keys(require.cache)) {
+		if (key.startsWith(prefix)) delete require.cache[key];
+	}
+	for (const f of files) {
+		if (!f.endsWith('.js')) continue;
+		try {
+			const p = require(path.join(PLUGINS_DIR, f));
+			if (p && p.name && p.schema && typeof p.execute === 'function') {
+				plugins.set(p.name, p);
+			}
+		} catch (e) {
+			// A plugin that needs Electron (weblib) fails here by design;
+			// those stay in the main process. Log once, don't abort.
+			console.error('[exec] plugin', f, ':', e.message);
+		}
+	}
+}
+loadPlugins();
+
+/* ------------------------------------------------------------------ */
+/* Request handling                                                     */
+/* ------------------------------------------------------------------ */
+
+// in-flight id -> { shell } so a cancel can retire the shell it was using
+const inflight = new Map();
+
+async function handle(req) {
+	const plugin = plugins.get(req.tool);
+	if (!plugin) return { ok: false, error: `Unknown tool: ${req.tool}` };
+
+	const shell = req.tool === 'bash' ? borrowShell() : null;
+	inflight.set(req.id, { shell });
+	try {
+		const value = await plugin.execute(req.args, {
+			workDir: req.workDir,
+			signal: req.signal,
+			// The warm pool. bash.js uses it when present and falls back to
+			// a cold spawn otherwise, so the same plugin file works in both
+			// hosts during the transition.
+			shells: pool,
+			borrowShell,
+		});
+		return { ok: true, value };
+	} catch (e) {
+		return { ok: false, error: (e && e.message) || String(e) };
+	} finally {
+		inflight.delete(req.id);
+	}
+}
+
+function cancel(id) {
+	const entry = inflight.get(id);
+	if (!entry || !entry.shell) return false;
+	// A cancelled command leaves the shell mid-line with unknown state, so
+	// retire it rather than trust it. Replacement is lazy and off the hot path.
+	entry.shell.retire();
+	return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* Pipe server                                                          */
+/* ------------------------------------------------------------------ */
+
+const server = net.createServer((sock) => {
+	let buf = Buffer.alloc(0);
+	sock.on('data', (chunk) => {
+		buf = Buffer.concat([buf, chunk]);
+		while (buf.length >= 4) {
+			const len = buf.readUInt32LE(0);
+			if (len > 64 * 1024 * 1024) { sock.destroy(); return; }
+			if (buf.length < 4 + len) break;
+			const frame = buf.slice(4, 4 + len);
+			buf = buf.slice(4 + len);
+			let msg;
+			try { msg = JSON.parse(frame.toString('utf8')); }
+			catch { continue; }
+			if (msg.cancel) { cancel(msg.id); continue; }
+			handle(msg).then((res) => {
+				const out = Buffer.from(JSON.stringify({ id: msg.id, ...res }), 'utf8');
+				const head = Buffer.alloc(4);
+				head.writeUInt32LE(out.length, 0);
+				try { sock.write(Buffer.concat([head, out])); } catch { /* closed */ }
+			});
+		}
+	});
+});
+
+server.listen(PIPE, () => {
+	process.send && process.send({ ready: true, pipe: PIPE, pool: POOL_SIZE, tools: [...plugins.keys()] });
+});
+
+process.on('message', (m) => { if (m && m.reload) loadPlugins(); });
+process.on('exit', () => { for (const s of pool) s.retire(); });

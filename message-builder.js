@@ -32,11 +32,18 @@ export function isImageResult(content) {
 	return typeof content === "string" && content.startsWith(IMAGE_MARKER);
 }
 
-/** Parse an image marker into { filename, mimeType, base64 } */
+/** Parse an image marker into { filename, mimeType, base64 }.
+ *  Returns null if the marker is malformed or its base64 payload is invalid
+ *  (e.g. truncated upstream) so callers can degrade to a text error instead
+ *  of sending a broken data URL that crashes the server. */
 export function parseImageMarker(content) {
 	const parts = content.split("|");
 	if (parts.length < 4) return null;
-	return { filename: parts[1], mimeType: parts[2], base64: parts.slice(3).join("|") };
+	const base64 = parts.slice(3).join("|");
+	if (base64.length === 0 || base64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,3}$/.test(base64)) {
+		return null;
+	}
+	return { filename: parts[1], mimeType: parts[2], base64 };
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -303,7 +310,13 @@ export async function buildMessages(history) {
 			// Convert image marker to multi-modal tool response
 			const img = parseImageMarker(msg.content);
 			if (!img) {
-				messages.push(toWire(msg)); // fallback: send as-is
+				// Malformed/corrupt marker — send a readable error rather than
+				// the raw base64 blob or a broken data URL.
+				messages.push({
+					role: "tool",
+					tool_call_id: msg.tool_call_id,
+					content: "[image marker malformed or truncated — base64 payload failed validation; re-read the image or downscale it]",
+				});
 				continue;
 			}
 			messages.push({
