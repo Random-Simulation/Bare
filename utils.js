@@ -356,7 +356,7 @@ export function truncateToolOutput(content, isRead = false) {
 	// (plus a truncation footer) makes the data URL invalid on the server.
 	// (Mirrors the __IMAGE__ exemption in sanitizeToolOutput.) Oversized
 	// images are rejected up-front by plugins/read.js instead.
-	if (content.startsWith('__IMAGE__|')) return content;
+	if (content.startsWith('__IMAGE__|') || content.startsWith('__VIDEO__|')) return content;
 	// Read budget ~125k tokens (≈500k chars at ~4 chars/token). Non-read tools
 	// (bash/grep) get a smaller cap so a stray command can't flood context.
 	const MAX_CHARS = isRead ? 500000 : 40000;
@@ -439,8 +439,8 @@ export function sanitizeToolOutput(text) {
 	const MAX_LINE_LEN = 200000;
 	const lines = sanitized.split('\n');
 	for (let i = 0; i < lines.length; i++) {
-		// Don't truncate __IMAGE__ marker lines — they contain base64 data
-		if (lines[i].startsWith('__IMAGE__|')) continue;
+		// Don't truncate __IMAGE__/__VIDEO__ marker lines — they contain base64 data
+		if (lines[i].startsWith('__IMAGE__|') || lines[i].startsWith('__VIDEO__|')) continue;
 		if (lines[i].length > MAX_LINE_LEN) {
 			lines[i] = lines[i].substring(0, MAX_LINE_LEN) + '... [line truncated — single line exceeds the read budget; use grep to inspect it]';
 		}

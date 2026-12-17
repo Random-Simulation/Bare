@@ -5,7 +5,17 @@ const path = require('path');
 const crypto = require('crypto');
 
 const MAX_OUTPUT_LENGTH = 50_000;
-const DEFAULT_BASH_TIMEOUT_MS = 15_000;
+// Deliberately short. bash is for fast inspection (ls, dir, findstr, git
+// status); anything genuinely long belongs in `proc`, which exists because
+// bash blocks.
+//
+// 3s is set by the slowest COMMON path, not by typical ones. Measured on this
+// machine: warm shell round-trip 1-34ms, cold cmd.exe 12ms, the PowerShell
+// detour multi-line commands take ~244ms, and a first spawn of a binary the
+// AV cache hasn't seen ~708ms. 3s leaves ~4x headroom over the worst of those.
+// Going lower buys nothing for fast commands (they finish in milliseconds
+// regardless) and only starts killing legitimate slow ones.
+const DEFAULT_BASH_TIMEOUT_MS = 3_000;
 
 // Self-contained shell detection — no external dependencies
 const SHELL = process.platform === 'win32' ? 'cmd.exe' : process.platform === 'darwin' ? 'zsh' : 'bash';
@@ -87,18 +97,41 @@ function killTree(proc) {
 	} catch { /* already gone */ }
 }
 
+/**
+ * Timeout result string.
+ *
+ * The old `[timeout after 15s]` told the model nothing it could act on, so it
+ * either retried the identical command or gave up. This says what happened,
+ * keeps the partial output (usually the clue to why it hung), and names both
+ * escape routes: raise the timeout, or move the work to proc.
+ */
+function timeoutHint(timeoutMs, stdout, stderr) {
+	const secs = timeoutMs / 1000;
+	const partial = (stdout + stderr).trim();
+	const head = `[timeout after ${secs}s] command killed; this was longer than the ${secs}s default.`;
+	if (!partial) {
+		return head + ' No output yet. If it really is slow (build/install/clone/test), re-run with timeout:<seconds>, ' +
+			'or start it with proc and poll it.';
+	}
+	return head + ' Partial output:\n' + partial +
+		'\n\nIf it was still working, re-run with timeout:<seconds> or use proc for background work.';
+}
+
 module.exports = {
 	name: "bash",
 	schema: {
 		type: "function",
 		function: {
 			name: "bash",
-			description: "Run a shell command. On Windows single-line commands use cmd.exe (dir, findstr, %VAR%, 2>nul). Prefer single-line commands; for multi-line programs (e.g. python) write the code to a file first, then run it. Returns combined stdout+stderr. Optional timeout (seconds).",
+			description: "Run a shell command; blocks until it exits. 3s default timeout — for fast inspection (dir, findstr, git status), not for work. " +
+				"If it may run longer, use proc instead. Pass timeout (seconds) only when you know the duration. " +
+				"Windows: single-line runs cmd.exe (dir, findstr, %VAR%, 2>nul); for multi-line programs write the code to a file first. " +
+				"Returns combined stdout+stderr.",
 			parameters: {
 				type: "object",
 				properties: {
 					command: { type: "string", description: "Command to run" },
-					timeout: { type: "number", description: "Timeout (seconds)" },
+					timeout: { type: "number", description: "Timeout in seconds (any value). Default 3s. Only raise when you know the duration." },
 				},
 				required: ["command"],
 			},
@@ -126,7 +159,7 @@ module.exports = {
 			const shell = ctx.borrowShell();
 			const r = await shell.run(args.command, ctx.workDir, timeout);
 			if (r.code === -1) {
-				return `[timeout after ${timeout / 1000}s]`;
+				return timeoutHint(timeout, r.stdout, r.stderr);
 			}
 			const combined = (r.stdout + r.stderr).trim();
 			const truncated = combined.length > MAX_OUTPUT_LENGTH
@@ -186,7 +219,7 @@ module.exports = {
 
 			const timer = setTimeout(() => {
 				killTree(proc);
-				finish(formatResult(`[timeout after ${timeout / 1000}s]`));
+				finish(timeoutHint(timeout, stdout, stderr));
 			}, timeout);
 
 			if (signal) {

@@ -37,6 +37,7 @@ import {
 import {
 	isImageResult,
 	parseImageMarker,
+	isVideoResult,
 } from './message-builder.js';
 
 import {
@@ -147,6 +148,36 @@ export const GENERIC_HANDLER = {
 		if (uiBlock?.quiet) hideQuietStatus();
 	}
 };
+
+/* -- screen --
+ * The result is a base64 marker. Logging or rendering it verbatim would put
+ * a few hundred kilobytes into the event log and the chat block, so both see
+ * a short label instead; the bytes travel to the server via message-builder. */
+UIRegistry.set('screen', {
+	create: (entry, order) => {
+		const target = extractPartialValue(entry, 'target') || 'window';
+		const text = target === 'list' ? 'Listing windows...' : `Capturing ${target}...`;
+		if (!isVerbose()) { showQuietStatus(text); return { type: 'screen', block: null, quiet: true }; }
+		const block = createGenericToolBlock('screen', text);
+		insertBlock(block.el, order);
+		return { type: 'screen', block };
+	},
+	complete: (uiBlock, result, tc) => {
+		const media = isImageResult(result) ? 'image' : isVideoResult(result) ? 'clip' : null;
+		logToolCall('screen', tc?.args, media ? `[${media} captured]` : result, null);
+		if (uiBlock?.block) {
+			uiBlock.block.summary.textContent = media === 'clip' ? 'Recorded clip' : 'Captured screen';
+			completeGenericToolBlock(uiBlock.block, true, media ? `[${media} captured]` : result, '');
+		}
+		if (uiBlock?.quiet) hideQuietStatus();
+	},
+	completeError: (uiBlock, error, tc) => {
+		const msg = (typeof error === 'object' && error) ? error.message : error;
+		logToolCall('screen', tc?.args, null, msg);
+		if (uiBlock?.block) uiBlock.block.summary.textContent = String(msg);
+		if (uiBlock?.quiet) hideQuietStatus();
+	}
+});
 
 /* -- write -- */
 UIRegistry.set('write', {

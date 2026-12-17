@@ -59,6 +59,60 @@ const POOL_SIZE = Math.max(1, Math.min(8, parseInt(POOL_ARG, 10) || 4));
  */
 const SENTINEL_BASE = '__BARE_DONE_';
 
+/* ------------------------------------------------------------------ */
+/* Pipeline pre-flight                                                 */
+/* ------------------------------------------------------------------ */
+/*
+ * cmd.exe wedges — silently, for the whole timeout — when a member of a
+ * pipeline does not exist. It creates the anonymous pipe, the member never
+ * launches, and the trailing `& echo <sentinel>` never runs, so Shell.run()
+ * waits for a sentinel that cannot arrive. `echo hi | nosuchcmd123` hangs
+ * for the full timeout; the same word without the pipe returns instantly.
+ *
+ * So check the segments before writing anything to the shell. A miss is
+ * reported as a normal 127 carrying the cmd.exe translation the agent
+ * actually needs. That also fixes the quieter half of the bug: a bare
+ * missing command used to return exit 0 and no output, which is
+ * indistinguishable from "matched nothing".
+ */
+const CMDS_INTERNAL = new Set([
+	'echo','dir','type','find','findstr','for','if','set','cd','chcp','rem',
+	'call','goto','pause','ver','vol','date','time','exit','title','prompt',
+	'pushd','popd','del','erase','move','copy','xcopy','md','mkdir','rd','ren',
+	'start','where','cls','more','sort','assoc','ftype','waitfor',
+]);
+const _tokenSeen = new Map();   // token -> bool, cached for the life of this process
+
+function _cmdExists(token) {
+	const t = token.toLowerCase();
+	if (CMDS_INTERNAL.has(t)) return true;
+	if (/\.(exe|cmd|bat|com)$/.test(t)) return true;
+	if (_tokenSeen.has(t)) return _tokenSeen.get(t);
+	let ok = true;
+	try {
+		ok = cp.spawnSync('where', [token], { windowsHide: true }).status === 0;
+	} catch { ok = true; }        // never fail a command because the check failed
+	_tokenSeen.set(t, ok);
+	return ok;
+}
+
+/**
+ * First word of every pipeline segment that is not a real command.
+ * Splits on |, ||, && and & — the separators cmd.exe treats as command
+ * boundaries. A token carrying a quote, slash, dash or equals is a path or
+ * an option rather than a command, so `findstr /c:"a & b" f` does not split
+ * into a bogus segment: the trailing fragment is `b"`, which the quote test
+ * skips.
+ */
+function missingPipelineMember(command) {
+	if (process.platform !== 'win32') return null;
+	for (const seg of command.split(/\s*(?:\|\||&&|&|\|)\s*/)) {
+		const w = seg.trim().split(/\s+/)[0];
+		if (w && !/["'/=-]/.test(w) && !_cmdExists(w)) return w;
+	}
+	return null;
+}
+
 class Shell {
 	constructor(index) {
 		this.index = index;
@@ -109,6 +163,17 @@ class Shell {
 
 	/** Run one command; resolves { stdout, stderr, code }. */
 	run(command, cwd, timeoutMs) {
+		// A pipeline with a missing member wedges cmd.exe outright, so it never
+		// reaches the shell. Answer here instead.
+		const missing = missingPipelineMember(command);
+		if (missing) {
+			return Promise.resolve({
+				stdout: '',
+				stderr: `'${missing}' is not recognized — this shell is cmd.exe, not sh. ` +
+					'grep->findstr /n  wc -l->find /c /v ""  head->use read  xargs->for  paste->n/a.',
+				code: 127,
+			});
+		}
 		return new Promise((resolve) => {
 			if (this.dead) { this.spawn(); this.dead = false; }
 			const token = SENTINEL_BASE + Math.random().toString(36).slice(2) + '__';
@@ -167,6 +232,12 @@ class Shell {
 	/** Drop this shell; the pool replaces it lazily on next borrow. */
 	retire() {
 		this.dead = true;
+		// Detach the listeners before killing. A dying cmd.exe can still flush
+		// buffered output, and the pool round-robins: left attached, that late
+		// output is reported as the result of whatever call borrows this shell
+		// next — which is how a timed-out command's text used to surface in the
+		// following, unrelated call.
+		try { this.proc.removeAllListeners(); } catch { /* already gone */ }
 		try { this.proc.kill(); } catch { /* already gone */ }
 	}
 }

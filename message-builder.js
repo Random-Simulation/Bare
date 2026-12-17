@@ -6,6 +6,7 @@ import { normalizeGemmaTokens, REASONING_TAGS } from './utils.js';
 // ═══════════════════════════════════════════════════════════
 
 export const IMAGE_MARKER = "__IMAGE__|";
+export const VIDEO_MARKER = "__VIDEO__|";
 
 // Cached absolute path to the tool plugin template file.
 // Resolved on first call to buildMessages() via IPC to main process.
@@ -38,6 +39,25 @@ export function isImageResult(content) {
  *  of sending a broken data URL that crashes the server. */
 export function parseImageMarker(content) {
 	const parts = content.split("|");
+	if (parts.length < 4) return null;
+	const base64 = parts.slice(3).join("|");
+	if (base64.length === 0 || base64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,3}$/.test(base64)) {
+		return null;
+	}
+	return { filename: parts[1], mimeType: parts[2], base64 };
+}
+
+/** Detect if a tool result is a video marker */
+export function isVideoResult(content) {
+	return typeof content === "string" && content.startsWith(VIDEO_MARKER);
+}
+
+/** Parse a video marker into { filename, mimeType, base64 }.
+ *  A clip marker may carry trailing prose on later lines (fps, file path),
+ *  so the base64 payload ends at the first newline. */
+export function parseVideoMarker(content) {
+	const head = content.split("\n")[0];
+	const parts = head.split("|");
 	if (parts.length < 4) return null;
 	const base64 = parts.slice(3).join("|");
 	if (base64.length === 0 || base64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,3}$/.test(base64)) {
@@ -325,6 +345,26 @@ export async function buildMessages(history) {
 				content: [
 					{ type: "text", text: `Image: ${img.filename}` },
 					{ type: "image_url", image_url: { url: `data:${img.mimeType};base64,${img.base64}` } },
+				],
+			});
+		} else if (msg.role === "tool" && isVideoResult(msg.content)) {
+			// Video marker — the engine decodes it itself (NVDEC where available),
+			// so the clip goes over as one part rather than as sampled frames.
+			const vid = parseVideoMarker(msg.content);
+			if (!vid) {
+				messages.push({
+					role: "tool",
+					tool_call_id: msg.tool_call_id,
+					content: "[video marker malformed or truncated — re-record a shorter clip]",
+				});
+				continue;
+			}
+			messages.push({
+				role: "tool",
+				tool_call_id: msg.tool_call_id,
+				content: [
+					{ type: "text", text: `Video: ${vid.filename}` },
+					{ type: "video_url", video_url: { url: `data:${vid.mimeType};base64,${vid.base64}` } },
 				],
 			});
 		} else if (msg.role === "user" && Array.isArray(msg.images) && msg.images.length > 0) {

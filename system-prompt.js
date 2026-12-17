@@ -67,6 +67,10 @@ export async function getSystemPrompt() {
   fee"): an unmatched $ swallows whole sentences into a maths span.
   In prose write percentages as words ("30 percent"); inside maths use \%.
 - Be friendly if just chatting.
+- To see something on screen, use screen — it targets a window by title, which
+  keeps detail high for the same cost. Capture only when you need to see it.
+- For anything long-running (dev server, build, tests) use proc start then
+  proc wait for a line you care about, not bash and not repeated polling.
 - On task completion: brief summary, then call finish_task`;
 
 	if (safetyRules.length > 0) {

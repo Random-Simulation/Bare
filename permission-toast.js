@@ -19,6 +19,9 @@ const TOOL_RISK = {
 	read: 'low',
 	grep: 'low',        // read-only search; prompting on every lookup would be brutal
 	websearch: 'low',
+	// screen sees the whole desktop; proc leaves a process running you can't see
+	screen: 'medium',
+	proc: 'medium',
 	// Custom plugins (anything not in this map) default to 'medium'
 };
 
@@ -31,6 +34,8 @@ const TOOL_LABELS = {
 	grep: 'search file contents',
 	websearch: 'search the web',
 	finish_task: 'finish the task',
+	screen: 'look at the screen',
+	proc: 'run a background command',
 };
 
 /**
