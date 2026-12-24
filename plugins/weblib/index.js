@@ -41,8 +41,17 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // ----------------------------------------------------------------------------
 // Window pool
 // ----------------------------------------------------------------------------
-let pool = [];           // [{ win, busy }]
-let idleTimer = null;
+// The pool lives on a globalThis anchor, NOT in module scope. The plugin
+// loader clears the require cache for everything under the plugins dir on
+// every reload (and re-reloads on each file change), so this file re-executes
+// repeatedly. Module-scope state would give each reload its own pool —
+// orphaning the previous reload's hidden windows — and would stack another
+// will-quit listener each time until Node's MaxListeners warning fired.
+const S = globalThis.__bareWeblib || (globalThis.__bareWeblib = {
+	pool: [],             // [{ win, busy }]
+	idleTimer: null,
+	quit: null,           // the will-quit handler we registered
+});
 
 function makeWindow() {
 	return new BrowserWindow({
@@ -54,17 +63,17 @@ function makeWindow() {
 }
 
 function touchIdle() {
-	if (idleTimer) clearTimeout(idleTimer);
-	idleTimer = setTimeout(destroyAll, IDLE_MS);
-	if (idleTimer.unref) idleTimer.unref();
+	if (S.idleTimer) clearTimeout(S.idleTimer);
+	S.idleTimer = setTimeout(destroyAll, IDLE_MS);
+	if (S.idleTimer.unref) S.idleTimer.unref();
 }
 
 function destroyAll() {
-	if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
-	for (const slot of pool) {
+	if (S.idleTimer) { clearTimeout(S.idleTimer); S.idleTimer = null; }
+	for (const slot of S.pool) {
 		try { if (!slot.win.isDestroyed()) slot.win.destroy(); } catch { /* gone */ }
 	}
-	pool = [];
+	S.pool = [];
 }
 
 // Acquire a non-busy window, growing the pool up to MAX_WINDOWS. Waits for a
@@ -72,12 +81,12 @@ function destroyAll() {
 async function acquire(signal) {
 	const deadline = Date.now() + ACQUIRE_TIMEOUT;
 	while (true) {
-		for (const slot of pool) {
+		for (const slot of S.pool) {
 			if (!slot.win.isDestroyed() && !slot.busy) { slot.busy = true; touchIdle(); return slot.win; }
 		}
-		if (pool.length < MAX_WINDOWS) {
+		if (S.pool.length < MAX_WINDOWS) {
 			const slot = { win: makeWindow(), busy: true };
-			pool.push(slot);
+			S.pool.push(slot);
 			touchIdle();
 			return slot.win;
 		}
@@ -88,11 +97,16 @@ async function acquire(signal) {
 }
 
 function release(win) {
-	for (const slot of pool) if (slot.win === win) slot.busy = false;
+	for (const slot of S.pool) if (slot.win === win) slot.busy = false;
 	touchIdle();
 }
 
 // Tear the pool down when the app quits so no zombie Chromium lingers.
+// Idempotent across reloads: drop the handler a previous copy of this module
+// registered before adding the current one, so repeated reloads neither stack
+// listeners nor leak the EventEmitter.
+if (S.quit) app.removeListener("will-quit", S.quit);
+S.quit = destroyAll;
 app.on("will-quit", destroyAll);
 
 // ----------------------------------------------------------------------------

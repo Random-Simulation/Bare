@@ -29,6 +29,19 @@ async function getPromptAddition() {
 	return _promptAddition;
 }
 
+/**
+ * The "don't kill your own server" rule, with the live port interpolated.
+ * Falls back to the generic wording when no port is configured (e.g. a
+ * not-yet-detected server), so the rule is never stated with a blank port.
+ */
+function getServerRule() {
+	const port = window.__settings?.serverPort;
+	if (port) {
+		return `- You run on an electron harness, served locally. Never close all node/electron processes or shutdown the server on port ${port}. You run on these so you will shut yourself down.`;
+	}
+	return '- You run on an electron harness, served locally. Never close all node/electron processes or shutdown servers without knowing what they are. You run on these so you will shut yourself down.';
+}
+
 /** Build dynamic safety rules based on current settings */
 function getSafetyRules() {
 	const rules = [];
@@ -66,11 +79,9 @@ export async function getSystemPrompt() {
   Never use $ for currency in prose - spell it out ("5 USD", "a 5-dollar
   fee"): an unmatched $ swallows whole sentences into a maths span.
   In prose write percentages as words ("30 percent"); inside maths use \%.
-- Be friendly if just chatting.
-- To see something on screen, use screen — it targets a window by title, which
-  keeps detail high for the same cost. Capture only when you need to see it.
-- For anything long-running (dev server, build, tests) use proc start then
-  proc wait for a line you care about, not bash and not repeated polling.
+- To draw a diagram use ASCII in a fenced code block with box-drawing
+  characters, kept under ~72 columns so it fits the chat bubble.
+${getServerRule()}
 - On task completion: brief summary, then call finish_task`;
 
 	if (safetyRules.length > 0) {

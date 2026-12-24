@@ -295,7 +295,23 @@ export async function buildMessages(history) {
 
 	const messages = [{ role: "system", content: base }];
 
+	// The engine accepts video_url only on a USER message — a tool result
+	// holding one is rejected outright (400 "a tool result cannot hold a
+	// video"), which used to kill the turn right after every clip and burn
+	// all crash retries. So a clip is buffered here and flushed as its own
+	// user turn once the tool group it answers is complete.
+	let pendingVideo = null;
+	const flushVideo = () => {
+		if (!pendingVideo) return;
+		messages.push({ role: "user", content: [ pendingVideo ] });
+		pendingVideo = null;
+	};
+
 	for (const msg of history) {
+		// A video can only ride after the tool results it answers, so hold it
+		// until this turn's tool group is done — i.e. until a non-tool message.
+		if (msg.role !== "tool") flushVideo();
+
 		if (msg.role === "assistant") {
 			// Handle reasoning — separate field (new) or embedded tags in content
 			let reasoning = msg.reasoning;
@@ -362,11 +378,9 @@ export async function buildMessages(history) {
 			messages.push({
 				role: "tool",
 				tool_call_id: msg.tool_call_id,
-				content: [
-					{ type: "text", text: `Video: ${vid.filename}` },
-					{ type: "video_url", video_url: { url: `data:${vid.mimeType};base64,${vid.base64}` } },
-				],
+				content: `Video: ${vid.filename} recorded — clip attached in the next message.`,
 			});
+			pendingVideo = { type: "video_url", video_url: { url: `data:${vid.mimeType};base64,${vid.base64}` } };
 		} else if (msg.role === "user" && Array.isArray(msg.images) && msg.images.length > 0) {
 			// User message with attached images
 			messages.push({
@@ -384,5 +398,6 @@ export async function buildMessages(history) {
 		}
 	}
 
+	flushVideo();
 	return messages;
 }

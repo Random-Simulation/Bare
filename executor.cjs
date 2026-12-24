@@ -81,6 +81,20 @@ const CMDS_INTERNAL = new Set([
 	'pushd','popd','del','erase','move','copy','xcopy','md','mkdir','rd','ren',
 	'start','where','cls','more','sort','assoc','ftype','waitfor',
 ]);
+
+/* ------------------------------------------------------------------ */
+/* Interactive prompts                                                 */
+/* ------------------------------------------------------------------ */
+/*
+ * The pooled shell's stdin IS the command pipe, so a command that asks a
+ * question blocks forever: `copy a b` with an existing b prints
+ * "Overwrite b? (Yes/No/All)" and waits, and the next command we write is
+ * swallowed as the answer. The call then hangs for its whole timeout.
+ *
+ * Detect the prompt in the partial output and settle immediately, retiring
+ * the shell — its state is unknown once a question is outstanding.
+ */
+const PROMPT_RE = /\(Yes\/No\/All\)|\(Yes,No,All\)|Press any key to continue|Overwrite \S+ \?|Delete \S+ \?/i;
 const _tokenSeen = new Map();   // token -> bool, cached for the life of this process
 
 function _cmdExists(token) {
@@ -197,6 +211,16 @@ class Shell {
 					// Strip the sentinel line and everything after it.
 					const keep = s.slice(0, at);
 					if (isErr) err = keep; else out = keep;
+					finish(0);
+					return;
+				}
+				// A question is outstanding: settle now rather than burn the
+				// whole timeout, and retire the shell so the pending answer
+				// cannot be mistaken for the next command.
+				if (PROMPT_RE.test(s)) {
+					err += '\n[prompt] command is waiting for confirmation — ' +
+						'use /y (copy, xcopy, del) or pipe an answer in.';
+					this.retire();
 					finish(0);
 				}
 			};

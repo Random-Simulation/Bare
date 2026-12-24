@@ -265,6 +265,12 @@ export async function send({ history, queuedMessages, chat, prompt, stopBtn, tex
     scrollToBottom();
   }
 
+  // Stop ends the turn, full stop. A cancel that lands mid-tool-phase clears
+  // isStreaming and this condition ends the loop on the next check — the tool
+  // result has already been pushed to history above, so nothing is lost and
+  // the agent sees the cancellation on the next turn. Do NOT re-enter the
+  // loop here to "let the agent react": that buys a whole extra model turn,
+  // and the user asked for stop, not for a reply.
   while (isStreaming()) {
 
     /* --- inject queued user messages --- */
@@ -323,6 +329,7 @@ export async function send({ history, queuedMessages, chat, prompt, stopBtn, tex
 
     const toolUIBlocks = new Map();
     const toolExecutions = [];
+    const toolExecIds = [];
     const executedToolIds = new Set();
     const permissionCheckedToolIds = new Set();
     // Tools waiting for permission — keep collecting args for a brief delay before showing the toast
@@ -770,16 +777,32 @@ export async function send({ history, queuedMessages, chat, prompt, stopBtn, tex
 
               return { toolCallId: tc.id, success: true, result };
             } catch (err) {
-              if (handler.completeError) {
-                handler.completeError(uiBlock, err, tc);
+              // completeError runs inside the catch, so a throw in there would
+              // reject this promise and take the whole batch with it. A UI
+              // hook must never be able to kill the loop.
+              try { handler.completeError?.(uiBlock, err, tc); } catch (e) {
+                console.warn('[tool] completeError threw:', e);
               }
-              return { toolCallId: tc.id, success: false, error: err.message };
+              // A cancel is not a failure of the loop. Report it as a tool
+              // result so the agent is told and can retry, instead of letting
+              // the abort escape and end the turn.
+              return { toolCallId: tc.id, success: false,
+                error: err && err.name === 'ToolCancelledError'
+                  ? `${tc.name} was cancelled mid-call; nothing was lost, retry or move on.`
+                  : err.message };
             }
           })();
           toolExecutions.push(p);
+          toolExecIds.push(tc.id);
         }
 
-        const results = await Promise.all(toolExecutions);
+        // allSettled, not all: one rejected call must not discard the results
+        // of its siblings, and must not reject out to the loop's catch where
+        // it would be counted as a crash.
+        const settled = await Promise.allSettled(toolExecutions);
+        const results = settled.map((s, i) => s.status === 'fulfilled'
+          ? s.value
+          : { toolCallId: toolExecIds[i], success: false, error: String(s.reason) });
 
         // Log assistant text BEFORE history push (matches DOM order: think → assistant → tools)
         if (assistantText.trim()) logAssistantText(assistantText.trim());

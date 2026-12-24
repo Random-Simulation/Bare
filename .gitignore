@@ -34,6 +34,7 @@ ehthumbs.db
 tests/
 
 # Scratch / one-off probes
+scratch/
 __pycache__/
 tmp-*
 tmp_*/

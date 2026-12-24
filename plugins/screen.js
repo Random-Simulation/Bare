@@ -132,7 +132,7 @@ module.exports = {
 				properties: {
 					target: { type: 'string', enum: ['window', 'screen', 'region', 'list'] },
 					window: { type: 'string', description: 'Substring of the window title' },
-					region: { type: 'string', description: 'x,y,w,h in pixels (target:region)' },
+					region: { type: 'string', description: 'x,y,w,h in full-desktop pixels (target:region). Easy to misjudge on multi-monitor/DPI setups — prefer target:window when you just want to see a control.' },
 					maxWidth: { type: 'number', description: 'Downscale to this width (default 1280)' },
 					clip: { type: 'boolean', description: 'Record a clip instead of a still' },
 					duration: { type: 'number', description: 'Clip length in seconds (default 4)' },
@@ -159,9 +159,15 @@ module.exports = {
 		/* --- pick the source ---------------------------------------- */
 		let src = null;
 		if (args.target === 'window' || (!args.target && args.window)) {
-			const q = (args.window || '').toLowerCase();
-			src = sources.find((s) => !s.display_id && s.name.toLowerCase().includes(q))
-				|| sources.find((s) => !s.display_id);
+			// Browsers put zero-width spaces in their window titles — Edge's is
+			// "Microsoft\u200BEdge" — so a plain substring match on "Microsoft Edge"
+			// silently misses. Strip the invisible range from both sides.
+			const strip = (s) => String(s).replace(/[\u200b-\u200f\ufeff]/g, '').toLowerCase();
+			const q = strip(args.window || '');
+			src = sources.find((s) => !s.display_id && strip(s.name).includes(q));
+			// No fallback to the first window: a near-miss query used to capture an
+			// unrelated window and label it as the one you asked for, so the error
+			// below never fired and the wrong screenshot looked like the right one.
 			if (!src) return `[screen] no window matching '${args.window}' — use target:'list'`;
 		} else {
 			src = sources.find((s) => s.display_id) || sources[0];
