@@ -71,9 +71,8 @@ export function parseVideoMarker(content) {
 // ═══════════════════════════════════════════════════════════
 
 /** Copy a history message for the wire: drops harness-internal bookkeeping
- *  fields (_skeleton, _synthetic, _handoff, _isContextSeparator, _elidedCount,
- *  _handoffRequest) and display-only attachments, which strict chat templates
- *  reject as unexpected properties. */
+ *  fields (_synthetic, _handoff, _handoffRequest) and display-only
+ *  attachments, which strict chat templates reject as unexpected properties. */
 function toWire(msg) {
 	const out = {};
 	for (const [k, v] of Object.entries(msg)) {
@@ -337,8 +336,7 @@ export async function buildMessages(history) {
 			};
 			// Send as 'reasoning_content' — this is the field name llama.cpp's
 			// preserve_thinking Jinja template expects for reasoning preservation.
-			// Skeleton messages skip reasoning to save tokens.
-			if (reasoning && !msg._skeleton) out.reasoning_content = reasoning;
+			if (reasoning) out.reasoning_content = reasoning;
 			if (msg.tool_calls) out.tool_calls = msg.tool_calls;
 			messages.push(out);
 

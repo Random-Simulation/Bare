@@ -4,7 +4,6 @@
 
 import { applyTheme } from './settings.js';
 import { loadHistory } from './history-store.js';
-import { resetTruncationState } from './context-truncation.js';
 import { sanitizeSavedChat } from './sanitizer.js';
 
 /**
@@ -27,8 +26,6 @@ export function resetSession(deps) {
 	window.__seq = 0;
 	window.__order = 0;
 
-	resetTruncationState(history);
-
 	if (window.resetContextBar) window.resetContextBar();
 	if (deps.resetFolderPrompt) deps.resetFolderPrompt();
 	prompt.focus();
@@ -49,10 +46,6 @@ export function loadHistoryIntoState(data) {
 	window.__eventLog = (data.eventLog && data.eventLog.length > 0) ? data.eventLog : [];
 	window.__seq = 0;
 	window.__order = 0;
-
-	// Restore zone state from persisted skeleton marks (loaded sessions
-	// continue the progression — a fresh re-split would shrink the head)
-	resetTruncationState(history);
 
 	const s = window.__session;
 	s.currentHistoryId = data.id;

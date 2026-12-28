@@ -28,7 +28,7 @@ import { saveHistoryFile, newHistoryId } from './history-store.js';
    provided) is the agent-facing text containing attachment content.
 /* ------------------------------------------------------------------ */
 import { buildMessages, detectParserBug, finalizeToolCalls } from './message-builder.js';
-import { truncateContextIfNeeded, resetTruncationState } from './context-truncation.js';
+import { needsHandoff } from './context-truncation.js';
 import { handleCrashRecovery, salvagePartialAssistant } from './crash-recovery.js';
 import UIRegistry, { GENERIC_HANDLER } from './ui-registry.js';
 import { requestPermission, needsPermission } from './permission-toast.js';
@@ -174,6 +174,96 @@ async function performHandoff(history, chat, scrollToBottom) {
   }
 }
 
+/**
+ * Run the full handoff sequence: ask the agent for a fresh-start message,
+ * persist the old session, wipe the UI and history, and seed a new session
+ * with the handoff text as its only message.
+ *
+ * Throws on failure — callers decide whether to fall back, retry or stop.
+ * The post-handoff request is a cold KV prefix by definition (the history is
+ * gone), which is the point of a handoff; the handoff request itself still
+ * reuses the warm prefix, since performHandoff only appends one message.
+ */
+async function runHandoff(history, chat, scrollToBottom) {
+  saveFullSession(history, window.__eventLog || []).catch(() => {});
+  addToast('Context full, handover being prepared', 'info', 5000);
+
+  const handoffText = await performHandoff(history, chat, scrollToBottom);
+
+  // ── Persist the old session before wiping ──────────────────────
+  // Isolated in its own try/catch so a save failure (disk full,
+  // IPC error) doesn't prevent the handoff from proceeding.
+  const s = window.__session;
+  if (!s.isTemporarySession && s.currentHistoryId) {
+    try {
+      await saveHistoryFile({
+        history,
+        chatHtml: chat.innerHTML,
+        eventLog: window.__eventLog || [],
+      });
+    } catch (saveErr) {
+      console.warn('[HANDOFF] Failed to save old session (handoff continues):', saveErr.message);
+    }
+  }
+
+  // Clear all UI messages and start fresh
+  chat.innerHTML = '';
+  window.__eventLog = [];
+  window.__seq = 0;
+  window.__order = 0;
+
+  // ── Start a NEW session for the post-handoff conversation ──────
+  // The old session was just saved under its existing ID; the new
+  // one gets a fresh ID so both appear in the history modal.
+  // Title is auto-generated from the handoff text on first save
+  // (uses the local Supra-50M model, falls back to HTTP).
+  s.currentHistoryId = await newHistoryId();
+  s.currentHistoryTitle = null;
+  s.awaitingTitle = false;
+
+  // Render the handoff message as the first user message
+  const handoffDiv = document.createElement('div');
+  handoffDiv.className = 'chat-item msg user markdown-content';
+  handoffDiv.dataset.seq = ++window.__seq;
+  handoffDiv.dataset.order = ++window.__order;
+  try {
+    renderMarkdownTo(handoffDiv, handoffText);
+  } catch {
+    handoffDiv.textContent = handoffText;
+  }
+  addCopyButtons(handoffDiv);
+  chat.appendChild(handoffDiv);
+
+  // Log to the event log for persistence / re-render
+  logUserMessage(handoffText);
+
+  // Restart with fresh context: the handoff message is the new
+  // first user message. All prior history is discarded.
+  history.length = 0;
+  history.push({ role: 'user', content: handoffText, _handoff: true });
+
+  // Force the context bar to show 0% until the next poll confirms
+  // the new (small) context — prevents a stale high % from the
+  // pre-handoff poll from re-triggering the handoff immediately.
+  if (window.resetContextBar) window.resetContextBar();
+
+  // ── Persist the new session (creates sessions/<newId>.json) ────
+  // saveHistoryFile auto-generates the title from the handoff text
+  // via the local titler model when currentHistoryTitle is null.
+  if (!s.isTemporarySession) {
+    await saveHistoryFile({
+      history,
+      chatHtml: chat.innerHTML,
+      eventLog: window.__eventLog || [],
+    });
+  }
+
+  scrollToBottom();
+
+  // Reset the context bar estimate — fresh context is small
+  window.__currentCtxPct = 10;
+}
+
 /* ------------------------------------------------------------------ */
 /* Agentic Loop — the main send() function                            */
 /* ------------------------------------------------------------------ */
@@ -213,6 +303,11 @@ export async function send({ history, queuedMessages, chat, prompt, stopBtn, tex
 
   let crashRetries = 0;
   const MAX_CRASH_RETRIES = 5;
+
+  // A handoff is the only way to free context, so a failing one has
+  // nowhere to degrade to. Bound the retries rather than spinning at 90%.
+  let handoffFails = 0;
+  const MAX_HANDOFF_FAILS = 3;
 
   // Salvage a partial stream (text + reasoning) into history, finalize the
   // in-flight DOM nodes, and log the partial turn. Shared by the stop path
@@ -360,102 +455,26 @@ export async function send({ history, queuedMessages, chat, prompt, stopBtn, tex
       permissionCheckedToolIds.add(pid);
     }
 
-    /* --- Context auto-truncation (preemptive, llama.cpp only) --- */
-    if (!['ollama', 'vllm'].includes(window.__settings?.serverType)) {
-      const truncResult = truncateContextIfNeeded(history, window.__currentCtxPct);
-      if (truncResult === 'handoff') {
-        /* --- Handoff: agent writes a fresh-start message, context resets --- */
-        saveFullSession(history, window.__eventLog || []).catch(() => {});
-        addToast('Context full, handover being prepared', 'info', 5000);
-
-        try {
-          const handoffText = await performHandoff(history, chat, scrollToBottom);
-
-          // ── Persist the old session before wiping ──────────────────────
-          // Isolated in its own try/catch so a save failure (disk full,
-          // IPC error) doesn't prevent the handoff from proceeding.
-          const s = window.__session;
-          if (!s.isTemporarySession && s.currentHistoryId) {
-            try {
-              await saveHistoryFile({
-                history,
-                chatHtml: chat.innerHTML,
-                eventLog: window.__eventLog || [],
-              });
-            } catch (saveErr) {
-              console.warn('[HANDOFF] Failed to save old session (handoff continues):', saveErr.message);
-            }
-          }
-
-          // Clear all UI messages and start fresh
-          chat.innerHTML = '';
-          window.__eventLog = [];
-          window.__seq = 0;
-          window.__order = 0;
-
-          // ── Start a NEW session for the post-handoff conversation ──────
-          // The old session was just saved under its existing ID; the new
-          // one gets a fresh ID so both appear in the history modal.
-          // Title is auto-generated from the handoff text on first save
-          // (uses the local Supra-50M model, falls back to HTTP).
-          s.currentHistoryId = await newHistoryId();
-          s.currentHistoryTitle = null;
-          s.awaitingTitle = false;
-
-          // Render the handoff message as the first user message
-          const handoffDiv = document.createElement('div');
-          handoffDiv.className = 'chat-item msg user markdown-content';
-          handoffDiv.dataset.seq = ++window.__seq;
-          handoffDiv.dataset.order = ++window.__order;
-          try {
-            renderMarkdownTo(handoffDiv, handoffText);
-          } catch {
-            handoffDiv.textContent = handoffText;
-          }
-          addCopyButtons(handoffDiv);
-          chat.appendChild(handoffDiv);
-
-          // Log to the event log for persistence / re-render
-          logUserMessage(handoffText);
-
-          // Restart with fresh context: the handoff message is the new
-          // first user message. All prior history is discarded.
-          history.length = 0;
-          history.push({ role: 'user', content: handoffText, _handoff: true });
-          resetTruncationState(history);
-
-          // Force the context bar to show 0% until the next poll confirms
-          // the new (small) context — prevents a stale high % from the
-          // pre-handoff poll from triggering a false-positive truncation.
-          if (window.resetContextBar) window.resetContextBar();
-
-          // ── Persist the new session (creates sessions/<newId>.json) ────
-          // saveHistoryFile auto-generates the title from the handoff text
-          // via the local titler model when currentHistoryTitle is null.
-          if (!s.isTemporarySession) {
-            await saveHistoryFile({
-              history,
-              chatHtml: chat.innerHTML,
-              eventLog: window.__eventLog || [],
-            });
-          }
-
-          scrollToBottom();
-
-          // Reset the context bar estimate — fresh context is small
-          window.__currentCtxPct = 10;
-        } catch (handoffErr) {
-          // Handoff failed — fall back to a forced stub pass so the
-          // context still gets truncated and the loop can continue.
-          console.warn('[HANDOFF] Failed, falling back to normal truncation:', handoffErr.message);
-          truncateContextIfNeeded(history, 100, true, true); // skipHandoff: force a stub
-          saveFullSession(history, window.__eventLog || []).catch(() => {});
-          window.__currentCtxPct = 50;
+    /* --- Context handoff (preemptive, llama.cpp only) --- */
+    if (!['ollama', 'vllm'].includes(window.__settings?.serverType) && needsHandoff(window.__currentCtxPct)) {
+      try {
+        await runHandoff(history, chat, scrollToBottom);
+        handoffFails = 0;
+      } catch (handoffErr) {
+        // No stub pass to fall back to any more: fall through to the normal
+        // request (the server may still accept it), and stop after a few
+        // failures rather than re-attempting every iteration forever.
+        console.warn('[HANDOFF] Failed:', handoffErr.message);
+        handoffFails++;
+        if (handoffFails >= MAX_HANDOFF_FAILS) {
+          const errorMsg = friendlyError(handoffErr);
+          logErrorMessage(errorMsg);
+          const div = document.createElement('div');
+          div.className = 'chat-item msg ai markdown-content';
+          div.textContent = `Context handoff failed ${handoffFails} times — ${errorMsg}`;
+          chat.appendChild(div);
+          break;
         }
-      } else if (truncResult) {
-        // Normal stub/wipe pass
-        saveFullSession(history, window.__eventLog || []).catch(() => {});
-        window.__currentCtxPct = 50; // conservative estimate until poll corrects
       }
     }
 
@@ -932,14 +951,21 @@ export async function send({ history, queuedMessages, chat, prompt, stopBtn, tex
       const isContextOverflow = err.message.toLowerCase().includes('exceeds') &&
         (err.message.toLowerCase().includes('context') || err.message.toLowerCase().includes('token'));
       if (isContextOverflow) {
-        console.log('[CTX OVERFLOW] Server rejected request — truncating and retrying...');
+        // The 90% estimate is a 1s poll, so it can lag. A handoff is the
+        // only mechanism left that frees context, so use it here too;
+        // if it fails, fall through to the crash-retry path below.
+        console.log('[CTX OVERFLOW] Server rejected request — handing off and retrying...');
         saveFullSession(history, window.__eventLog || []).catch(() => {});
-        truncateContextIfNeeded(history, 100, true, true); // force=true, skipHandoff=true (overflow needs space, not handoff)
-        window.__currentCtxPct = 60;
-        if (think?.details) {
-          try { think.details.remove(); } catch {}
+        try {
+          await runHandoff(history, chat, scrollToBottom);
+          handoffFails = 0;
+          if (think?.details) {
+            try { think.details.remove(); } catch {}
+          }
+          continue; // Retry with the fresh post-handoff history
+        } catch (handoffErr) {
+          console.warn('[CTX OVERFLOW] Handoff failed, falling back to crash retry:', handoffErr.message);
         }
-        continue; // Retry without incrementing crashRetries
       }
 
       crashRetries++;

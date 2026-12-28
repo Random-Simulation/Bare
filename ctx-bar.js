@@ -40,7 +40,7 @@ window.resetContextBar();
 
 // Optional slot pinning: when the user set a slot id (Settings → Slot),
 // track only that slot's usage so another app's slot never triggers our
-// bar or auto-truncation. Keep in sync with getSlotId() in utils.js.
+// bar or handoff. Keep in sync with getSlotId() in utils.js.
 function getPinnedSlotId() {
 	const raw = window.__settings ? window.__settings.slotId : null;
 	if (raw === null || raw === undefined || raw === '') return null;
@@ -149,7 +149,7 @@ async function pollContext() {
 		if (max === 0) return;
 
 		// Per-instance token cap: when bare.json sets contextTokenLimit, remap
-		// usage so the bar — and the 85% warning + 85% auto-truncation that
+		// usage so the bar — and the 90% warning + handoff that
 		// key off __currentCtxPct — operate relative to the cap instead of the
 		// server's full n_ctx. Absent → default behavior unchanged.
 		const rawPct = (used / max) * 100;
@@ -165,10 +165,10 @@ async function pollContext() {
 		const empty = getComputedStyle(document.documentElement).getPropertyValue('--ctx-empty').trim();
 		promptWrapper.style.background = `linear-gradient(to right, ${fill} ${displayPct}%, ${empty} ${displayPct}%)`;
 
-		// Show auto-truncation notice when context is getting full
+		// Show the handoff notice when context is getting full
 		if (displayPct > window.BARE.AUTO_TRUNCATE_THRESHOLD) {
 			clearWarning();
-			_ctxToast = addToast('Context will be auto-truncated after this message...', 'shimmer', 10000);
+			_ctxToast = addToast('Context nearly full — the agent will hand off after this message...', 'shimmer', 10000);
 		} else {
 			clearWarning();
 		}

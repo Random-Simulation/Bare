@@ -7,7 +7,7 @@ A super minimal agentic desktop harness. Connects to a local LLM and autonomousl
 - **Agentic loop** — autonomous agent with tool calls, auto-retry on crash
 - **Built-in tools** — `read`, `grep`, `write`, `edit`, `bash`, `websearch`, `finish_task`
 - **Plugin system** — drop a `.js` file into `plugins/` to add any tool (auto-reloads)
-- **Context management** — live context bar (llama.cpp only), auto-truncation at 85%
+- **Context management** — live context bar (llama.cpp only), agent handoff at 90%
 - **Safety** — workdir restriction, read-only mode, per-tool permission prompts
 
 ## Requirements
@@ -47,7 +47,7 @@ Chat with Bare — it will read, write, edit files and run commands in your proj
 ├── settings.js              Settings panel (server, theme, safety toggles)
 ├── plugin-loader.js         Auto-detects & hot-reloads plugins/*.js
 ├── message-builder.js       Builds conversation history for the LLM
-├── context-truncation.js    Truncates context when approaching limits
+├── context-truncation.js    Decides when to hand context off to a fresh agent
 ├── crash-recovery.js        Detects and recovers from LLM/server crashes
 ├── system-prompt.js         System prompt template
 ├── ui-blocks.js             Markdown/think/write block rendering

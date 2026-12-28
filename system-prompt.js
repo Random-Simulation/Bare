@@ -37,7 +37,7 @@ async function getPromptAddition() {
 function getServerRule() {
 	const port = window.__settings?.serverPort;
 	if (port) {
-		return `- You run on an electron harness, served locally. Never close all node/electron processes or shutdown the server on port ${port}. You run on these so you will shut yourself down.`;
+		return `- Never close all node/electron processes or shutdown the server on port ${port}.`;
 	}
 	return '- You run on an electron harness, served locally. Never close all node/electron processes or shutdown servers without knowing what they are. You run on these so you will shut yourself down.';
 }
