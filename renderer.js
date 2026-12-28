@@ -1,5 +1,6 @@
 import { escHtml, setAutoScroll, getScrollToBottom, saveSession, restoreSession, clearSession, flushSessionSync } from './utils.js';
 import { loadTools, send } from './agentic-loop.js';
+import { createGenericToolBlock } from './ui-blocks.js';
 import { initSettings } from './settings.js';
 import { initToolLog, applyVerboseMode, applyPendingVerboseMode, renderChatFromLog } from './verbose-mode.js';
 import { pendingAttachments, collectAttachments, clearAttachmentToasts, initAttachments } from './attachments.js';
@@ -269,7 +270,7 @@ function onQueueDrained() {
  * Start one agentic turn. Shared by submitPrompt and the background-job wake
  * below — both are "here is a user message, run the loop".
  */
-function launchTurn(text, displayText, images) {
+function launchTurn(text, displayText, images, opts = {}) {
   window.__streamStartVerbose = !!window.__settings?.verbose;
   return send({
     history, queuedMessages,
@@ -277,6 +278,7 @@ function launchTurn(text, displayText, images) {
     text,
     displayText,
     images,
+    noUserBubble: !!opts.noUserBubble,
     isStreaming: () => isStreaming,
     setIsStreaming: (v) => {
       isStreaming = v;
@@ -357,6 +359,20 @@ function submitPrompt() {
 const JOB_WAKE_MS = 500;
 const _jobWake = { timer: null, items: [] };
 
+/**
+ * Show a finished job as a tool result, not a user message. It is not
+ * something the user said, so a user bubble is the wrong shape — this is the
+ * same block a proc tool call would have produced.
+ */
+function renderJobBlock(item) {
+  const block = createGenericToolBlock('proc', item.label);
+  block.code.textContent = item.tail || '(no output)';
+  block._rawContent = item.tail || '';
+  block.details.classList.remove('pulsing');
+  chat.appendChild(block.details);
+  scrollToBottom();
+}
+
 function flushJobWake() {
   _jobWake.timer = null;
   const items = _jobWake.items.splice(0);
@@ -370,9 +386,11 @@ function flushJobWake() {
     return;
   }
 
-  // Idle: one turn carrying every finished job, so the agent can react to
-  // all of them at once instead of once each.
-  launchTurn(items.map(i => i.text).join('\n\n'), items.map(i => i.text).join('\n\n'), []);
+  // Idle: render each job as a tool result and start a turn that carries them
+  // without adding a user bubble of its own.
+  for (const it of items) renderJobBlock(it);
+  launchTurn(items.map(i => i.text).join('\n\n'), items.map(i => i.text).join('\n\n'), [],
+    { noUserBubble: true });
 }
 
 if (window.electron && window.electron.on) {
@@ -386,6 +404,8 @@ if (window.electron && window.electron.on) {
       : '';
     _jobWake.items.push({
       text: `[background job ${msg.id} ${state}] ${msg.cmd || ''}\nlog: ${msg.log || ''}${body}`,
+      label: `proc · background job ${msg.id} · ${state}`,
+      tail: msg.tail || '',
     });
     if (_jobWake.timer) return;
     _jobWake.timer = setTimeout(flushJobWake, JOB_WAKE_MS);

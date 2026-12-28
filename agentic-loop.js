@@ -267,7 +267,7 @@ async function runHandoff(history, chat, scrollToBottom) {
 /* ------------------------------------------------------------------ */
 /* Agentic Loop — the main send() function                            */
 /* ------------------------------------------------------------------ */
-export async function send({ history, queuedMessages, chat, prompt, stopBtn, text, displayText, images, isStreaming, setIsStreaming, requestStop, scrollToBottom, addMsg, onQueueDrained }) {
+export async function send({ history, queuedMessages, chat, prompt, stopBtn, text, displayText, images, noUserBubble, isStreaming, setIsStreaming, requestStop, scrollToBottom, addMsg, onQueueDrained }) {
   const promptText = text ?? prompt.value.trim();
   if (!promptText && queuedMessages.length === 0) return;
 
@@ -276,8 +276,14 @@ export async function send({ history, queuedMessages, chat, prompt, stopBtn, tex
     if (images && images.length > 0) userMsg.images = images;
     history.push(userMsg);
     const display = displayText || promptText;
-    addMsg('user', display);
-    logUserMessage(display, promptText);
+    // noUserBubble: the turn was started by something other than the user (a
+    // background job finishing). The model still needs the message in history,
+    // but the caller has already rendered it — as a tool result — so it must
+    // not also appear as a user bubble.
+    if (!noUserBubble) {
+      addMsg('user', display);
+      logUserMessage(display, promptText);
+    }
   }
 
   prompt.value = '';
