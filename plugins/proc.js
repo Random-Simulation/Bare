@@ -40,6 +40,20 @@ const POLL_MS = 250;
 // so a long job is started and left to report back rather than waited on —
 // see the proc:finished event emitted from `start`.
 const MAX_WAIT_S = 10;
+// How much of the log rides along with a finished job. The event otherwise
+// says only that it exited, so the agent still has to spend a `read` to see
+// what it printed — this tail is what saves that turn. Bounded because it
+// lands in context: a build's last 4 KB is the useful part (the error and
+// what preceded it), not its whole output.
+const TAIL_CHARS = 4000;
+
+/** Last TAIL_CHARS of a job's log, or '' if it is gone. */
+function tailOf(log) {
+	try {
+		const s = fs.readFileSync(log, 'utf8');
+		return s.length > TAIL_CHARS ? s.slice(-TAIL_CHARS) : s;
+	} catch { return ''; }
+}
 
 /** Kill a child and everything it spawned — same pattern as plugins/bash.js.
  *  proc.kill() only signals the shell, so on Windows a `cmd /c npm install`
@@ -154,12 +168,12 @@ module.exports = {
 			proc.stderr.on('data', (d) => tee(d.toString()));
 			proc.on('close', (code) => {
 				job.done = code;
-				if (emit) { try { emit({ event: 'proc:finished', id, code, cmd: args.command, log }); } catch { /* host gone */ } }
+				if (emit) { try { emit({ event: 'proc:finished', id, code, cmd: args.command, log, tail: tailOf(log) }); } catch { /* host gone */ } }
 			});
 			proc.on('error', (err) => {
 				tee('\n[proc] ' + err.message + '\n');
 				job.done = -1;
-				if (emit) { try { emit({ event: 'proc:finished', id, code: -1, cmd: args.command, log }); } catch { /* host gone */ } }
+				if (emit) { try { emit({ event: 'proc:finished', id, code: -1, cmd: args.command, log, tail: tailOf(log) }); } catch { /* host gone */ } }
 			});
 
 			return `[started ${id}] ${args.command}\nlog: ${log}`;

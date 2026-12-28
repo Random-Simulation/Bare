@@ -379,8 +379,13 @@ if (window.electron && window.electron.on) {
   window.electron.on('proc:finished', (msg) => {
     if (!msg || !msg.id) return;
     const state = msg.code === 0 ? 'exited 0' : `exited ${msg.code}`;
+    // The tail rides along so the agent does not have to spend a `read` to
+    // see what the job printed. Truncated by proc.js to TAIL_CHARS.
+    const body = msg.tail
+      ? `\n--- output (last ${msg.tail.length} chars) ---\n${msg.tail}`
+      : '';
     _jobWake.items.push({
-      text: `[background job ${msg.id} ${state}] ${msg.cmd || ''}\nlog: ${msg.log || ''}`,
+      text: `[background job ${msg.id} ${state}] ${msg.cmd || ''}\nlog: ${msg.log || ''}${body}`,
     });
     if (_jobWake.timer) return;
     _jobWake.timer = setTimeout(flushJobWake, JOB_WAKE_MS);
