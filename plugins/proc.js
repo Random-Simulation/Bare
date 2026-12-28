@@ -36,6 +36,10 @@ const LOG_DIR = path.join(os.tmpdir(), 'bare-proc');
 const MAX_READ = 20000;      // chars per read; the rest stays in the file
 const MAX_JOBS = 32;         // oldest finished job is evicted past this
 const POLL_MS = 250;
+// Hard ceiling on `wait`. Nothing in Bare blocks a turn for longer than this,
+// so a long job is started and left to report back rather than waited on —
+// see the proc:finished event emitted from `start`.
+const MAX_WAIT_S = 10;
 
 /** Kill a child and everything it spawned — same pattern as plugins/bash.js.
  *  proc.kill() only signals the shell, so on Windows a `cmd /c npm install`
@@ -109,7 +113,7 @@ module.exports = {
 						type: 'string',
 						description: 'wait only: return as soon as this text appears in the output',
 					},
-					timeout: { type: 'number', description: 'wait only: seconds to wait (default 20)' },
+					timeout: { type: 'number', description: 'wait only: seconds to wait (default 10, capped at 10)' },
 				},
 				required: ['action'],
 			},
@@ -127,6 +131,11 @@ module.exports = {
 			const log = path.join(LOG_DIR, id + '.log');
 			try { fs.writeFileSync(log, ''); } catch (e) { return `[proc] cannot create log: ${e.message}`; }
 
+			// Only `start` returns immediately, so the job outlives this call and
+			// nothing else can report its exit. Hand the host an emitter now and
+			// fire it on close — that is what queues the result for a later turn.
+			const emit = (ctx && typeof ctx.emit === 'function') ? ctx.emit : null;
+
 			const proc = cp.spawn(args.command, {
 				cwd: ctx.workDir,
 				shell: true,
@@ -143,8 +152,15 @@ module.exports = {
 			const tee = (chunk) => { try { fs.appendFileSync(log, chunk); } catch { /* gone */ } };
 			proc.stdout.on('data', (d) => tee(d.toString()));
 			proc.stderr.on('data', (d) => tee(d.toString()));
-			proc.on('close', (code) => { job.done = code; });
-			proc.on('error', (err) => { tee('\n[proc] ' + err.message + '\n'); job.done = -1; });
+			proc.on('close', (code) => {
+				job.done = code;
+				if (emit) { try { emit({ event: 'proc:finished', id, code, cmd: args.command, log }); } catch { /* host gone */ } }
+			});
+			proc.on('error', (err) => {
+				tee('\n[proc] ' + err.message + '\n');
+				job.done = -1;
+				if (emit) { try { emit({ event: 'proc:finished', id, code: -1, cmd: args.command, log }); } catch { /* host gone */ } }
+			});
 
 			return `[started ${id}] ${args.command}\nlog: ${log}`;
 		}
@@ -170,7 +186,8 @@ module.exports = {
 		}
 
 		if (action === 'wait') {
-			const lim = (Number(args.timeout) > 0 ? Number(args.timeout) : 20) * 1000;
+			const req = Number(args.timeout);
+			const lim = (Number.isFinite(req) && req > 0 ? Math.min(req, MAX_WAIT_S) : MAX_WAIT_S) * 1000;
 			const t0 = Date.now();
 			// Drain as we go so the pattern is matched against everything the
 			// job has produced, not just what arrived after we started waiting.

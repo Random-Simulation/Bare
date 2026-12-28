@@ -16,6 +16,9 @@ const MAX_OUTPUT_LENGTH = 50_000;
 // Going lower buys nothing for fast commands (they finish in milliseconds
 // regardless) and only starts killing legitimate slow ones.
 const DEFAULT_BASH_TIMEOUT_MS = 3_000;
+// Even an explicit timeout: cannot exceed this. bash is the fast-inspection
+// tool; anything longer belongs in proc, which reports back on a later turn.
+const MAX_BASH_TIMEOUT_MS = 10_000;
 
 // Self-contained shell detection — no external dependencies
 const SHELL = process.platform === 'win32' ? 'cmd.exe' : process.platform === 'darwin' ? 'zsh' : 'bash';
@@ -133,7 +136,7 @@ module.exports = {
 				type: "object",
 				properties: {
 					command: { type: "string", description: "Command to run" },
-					timeout: { type: "number", description: "Timeout in seconds (any value). Default 3s. Only raise when you know the duration." },
+					timeout: { type: "number", description: "Timeout in seconds (any value). Default 3s, capped at 10s. Only raise when you know the duration." },
 				},
 				required: ["command"],
 			},
@@ -142,7 +145,7 @@ module.exports = {
 	execute: async (args, ctx) => {
 		const rawTimeout = Number(args.timeout);
 		const timeout = (Number.isFinite(rawTimeout) && rawTimeout > 0)
-			? rawTimeout * 1000 : DEFAULT_BASH_TIMEOUT_MS;
+			? Math.min(rawTimeout * 1000, MAX_BASH_TIMEOUT_MS) : DEFAULT_BASH_TIMEOUT_MS;
 
 		/* ----------------------------------------------------------------
 		 * Warm path — used when hosted by executor.cjs.

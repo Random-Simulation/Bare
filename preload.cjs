@@ -42,6 +42,7 @@ const INVOKE_CHANNELS = new Set([
 const ON_CHANNELS = new Set([
 	'tools:changed',
 	'settings:workdir-changed',
+	'proc:finished',
 ]);
 
 const API_URL = process.env.API_URL || "http://127.0.0.1:8080";

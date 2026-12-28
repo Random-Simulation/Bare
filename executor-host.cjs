@@ -30,6 +30,9 @@ let disabled = false;          // set after repeated failures; back to in-proces
 let failures = 0;
 
 const pending = new Map();     // id -> { resolve, reject }
+// Set by main.js. Frames with an `event` field carry news about work that
+// outlived its call (a proc job exiting) and have no id to answer.
+let eventHandler = null;
 
 /* ------------------------------------------------------------------ */
 /* Connection                                                           */
@@ -51,6 +54,12 @@ function connect() {
 				buf = buf.slice(4 + len);
 				let msg;
 				try { msg = JSON.parse(frame.toString('utf8')); } catch { continue; }
+				// Unsolicited: no pending entry to resolve, so it must be routed
+				// before the lookup below would silently drop it.
+				if (msg.event) {
+					if (eventHandler) { try { eventHandler(msg); } catch (e) { console.warn('[executor] event handler threw:', e.message); } }
+					continue;
+				}
 				const entry = pending.get(msg.id);
 				if (!entry) continue;
 				pending.delete(msg.id);
@@ -131,4 +140,7 @@ function reload() {
 	try { sock.write(Buffer.alloc(4)); } catch { /* gone */ }
 }
 
-module.exports = { start, run, cancel, reload, available };
+/** Register the handler for unsolicited executor events. */
+function setEventHandler(fn) { eventHandler = fn; }
+
+module.exports = { start, run, cancel, reload, available, setEventHandler };

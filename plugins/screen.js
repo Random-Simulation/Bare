@@ -176,7 +176,9 @@ module.exports = {
 
 		/* --- clip ---------------------------------------------------- */
 		if (args.clip) {
-			const seconds = Math.min(Math.max(Number(args.duration) || 4, 1), 60);
+			// Capped at 10s like every other tool — a longer clip is a different
+			// request, not a longer one.
+			const seconds = Math.min(Math.max(Number(args.duration) || 4, 1), 10);
 			// Short clips are nearly free: fewer frames means the fixed token
 			// budget spreads over more pixels each, so raise the rate there.
 			const fps = Math.min(Math.max(Number(args.fps) || (seconds <= 10 ? 4 : 2), 1), 8);

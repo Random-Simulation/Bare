@@ -23,11 +23,12 @@ const crypto = require("crypto");
 // ----------------------------------------------------------------------------
 const MAX_WINDOWS    = 2;       // concurrent reused renderers
 const IDLE_MS        = 60_000;  // destroy the pool after this long idle
-const PAGE_TIMEOUT   = 15_000;  // hard cap per navigation
-const SEARCH_TIMEOUT = 12_000;
+// Every web call is capped at 10s: no tool in Bare blocks a turn for longer.
+const PAGE_TIMEOUT   = 10_000;  // hard cap per navigation
+const SEARCH_TIMEOUT = 10_000;
 const SETTLE_MS      = 900;     // post-load wait for JS-rendered content
 const SEARCH_SETTLE  = 400;
-const ACQUIRE_TIMEOUT= 20_000;  // how long to wait for a free window
+const ACQUIRE_TIMEOUT= 10_000;  // how long to wait for a free window
 const CACHE_TTL_MS   = 30 * 60_000; // reuse cached page text this long
 const MAX_BODY_CHARS = 300_000; // cap extracted text per page (memory bound)
 

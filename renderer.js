@@ -265,6 +265,42 @@ function onQueueDrained() {
   updateButtonVisibility();
 }
 
+/**
+ * Start one agentic turn. Shared by submitPrompt and the background-job wake
+ * below — both are "here is a user message, run the loop".
+ */
+function launchTurn(text, displayText, images) {
+  window.__streamStartVerbose = !!window.__settings?.verbose;
+  return send({
+    history, queuedMessages,
+    chat, prompt, stopBtn,
+    text,
+    displayText,
+    images,
+    isStreaming: () => isStreaming,
+    setIsStreaming: (v) => {
+      isStreaming = v;
+      updateButtonVisibility();
+      if (!v) applyPendingVerboseMode();
+    },
+    requestStop,
+    scrollToBottom,
+    addMsg,
+    onQueueDrained,
+  }).catch(err => {
+    console.error('Uncaught error in agentic loop:', err);
+    isStreaming = false;
+    applyPendingVerboseMode();
+    updateButtonVisibility();
+    const div = document.createElement('div');
+    div.className = 'chat-item msg ai markdown-content';
+    div.style.color = getComputedStyle(document.documentElement).getPropertyValue('--text-tert').trim();
+    div.textContent = `Agent loop crashed unexpectedly: ${err.message}`;
+    chat.appendChild(div);
+    scrollToBottom();
+  });
+}
+
 function submitPrompt() {
   // Block sending if no workDir has been chosen
   if (!isStreaming && !window.__settings?.workDir) {
@@ -298,36 +334,60 @@ function submitPrompt() {
     prompt.value = '';
     prompt.style.height = 'auto';
     updateButtonVisibility();
-    window.__streamStartVerbose = !!window.__settings?.verbose;
-    send({
-      history, queuedMessages,
-      chat, prompt, stopBtn,
-      text: fullText,
-      displayText,
-      images,
-      isStreaming: () => isStreaming,
-      setIsStreaming: (v) => {
-        isStreaming = v;
-        updateButtonVisibility();
-        if (!v) applyPendingVerboseMode();
-      },
-      requestStop,
-      scrollToBottom,
-      addMsg,
-      onQueueDrained,
-    }).catch(err => {
-      console.error('Uncaught error in agentic loop:', err);
-      isStreaming = false;
-      applyPendingVerboseMode();
-      updateButtonVisibility();
-      const div = document.createElement('div');
-      div.className = 'chat-item msg ai markdown-content';
-      div.style.color = getComputedStyle(document.documentElement).getPropertyValue('--text-tert').trim();
-      div.textContent = `Agent loop crashed unexpectedly: ${err.message}`;
-      chat.appendChild(div);
-      scrollToBottom();
-    });
+    launchTurn(fullText, displayText, images);
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* Background job results — auto-wake                                   */
+/* ------------------------------------------------------------------ */
+/* A proc job outlives the call that started it, so its exit arrives as a
+ * proc:finished event long after the tool returned. Two cases:
+ *
+ *   - the loop is still running: push to queuedMessages and the injection at
+ *     the top of the next iteration delivers it. agentic-loop.js even
+ *     continues instead of breaking while the queue is non-empty, so it is
+ *     never dropped.
+ *   - the turn has already ended: nothing will drain the queue, so start a
+ *     turn here. Without this the result waits for the user to type.
+ *
+ * Events are batched over a short window: three jobs finishing together
+ * should cost one model turn, not three. */
+
+const JOB_WAKE_MS = 500;
+const _jobWake = { timer: null, items: [] };
+
+function flushJobWake() {
+  _jobWake.timer = null;
+  const items = _jobWake.items.splice(0);
+  if (items.length === 0) return;
+
+  if (isStreaming) {
+    // The loop will inject these at the top of its next iteration.
+    for (const it of items) {
+      const entry = { text: it.text, displayText: it.text };
+      queuedMessages.push(entry);
+      addQueuedMsg(entry);
+    }
+    updateButtonVisibility();
+    return;
+  }
+
+  // Idle: one turn carrying every finished job, so the agent can react to
+  // all of them at once instead of once each.
+  launchTurn(items.map(i => i.text).join('\n\n'), items.map(i => i.text).join('\n\n'), []);
+}
+
+if (window.electron && window.electron.on) {
+  window.electron.on('proc:finished', (msg) => {
+    if (!msg || !msg.id) return;
+    const state = msg.code === 0 ? 'exited 0' : `exited ${msg.code}`;
+    _jobWake.items.push({
+      text: `[background job ${msg.id} ${state}] ${msg.cmd || ''}\nlog: ${msg.log || ''}`,
+    });
+    if (_jobWake.timer) return;
+    _jobWake.timer = setTimeout(flushJobWake, JOB_WAKE_MS);
+  });
 }
 
 prompt.addEventListener('keydown', (e) => {

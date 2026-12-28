@@ -247,6 +247,13 @@ pluginLoader.loadPlugins();
 // in-process path below, so startup is never blocked on it.
 executor.start(userPluginsDir);
 
+// A background job outlives the proc call that started it, so its exit is the
+// first unsolicited news on the pipe. Forward it: the renderer queues the
+// result as a message and wakes the loop if the turn has already ended.
+executor.setEventHandler((msg) => {
+	if (win && !win.isDestroyed()) win.webContents.send('proc:finished', msg);
+});
+
 pluginLoader.watchPlugins(() => {
 	executor.reload();
 	if (win && !win.isDestroyed()) {
@@ -328,6 +335,11 @@ ipcMain.handle("tool:execute", async (_event, toolName, args, callId) => {
 			templatePath: getTemplatePath(),
 			userDataDir,
 			signal: ctrl.signal,   // long-running tools may observe this and stop
+			// Parity with the executor path: a background job started here can
+			// still report its exit back to the renderer.
+			emit: (obj) => {
+				if (win && !win.isDestroyed()) win.webContents.send('proc:finished', obj);
+			},
 		});
 	} finally {
 		if (callId) runningTools.delete(callId);

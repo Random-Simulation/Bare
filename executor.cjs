@@ -330,6 +330,8 @@ async function handle(req) {
 			// hosts during the transition.
 			shells: pool,
 			borrowShell,
+			// Lets a plugin that outlives its own call (proc) report back later.
+			emit,
 		});
 		return { ok: true, value };
 	} catch (e) {
@@ -349,10 +351,38 @@ function cancel(id) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Unsolicited events                                                   */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Everything on this pipe so far is request/response, keyed by msg.id. A
+ * background job is the first thing that has news *after* its call returned,
+ * so it needs a frame with no id to answer. The host recognises `event` and
+ * routes it onward instead of looking it up in `pending`.
+ *
+ * One host connection exists at a time (executor-host dials once and keeps
+ * it), so a single module-level socket is enough; a reconnect simply
+ * replaces it.
+ */
+let activeSock = null;
+
+function emit(obj) {
+	if (!activeSock) return;
+	try {
+		const body = Buffer.from(JSON.stringify(obj), 'utf8');
+		const head = Buffer.alloc(4);
+		head.writeUInt32LE(body.length, 0);
+		activeSock.write(Buffer.concat([head, body]));
+	} catch { /* host gone — the job log on disk still has the output */ }
+}
+
+/* ------------------------------------------------------------------ */
 /* Pipe server                                                          */
 /* ------------------------------------------------------------------ */
 
 const server = net.createServer((sock) => {
+	activeSock = sock;
+	sock.on('close', () => { if (activeSock === sock) activeSock = null; });
 	let buf = Buffer.alloc(0);
 	sock.on('data', (chunk) => {
 		buf = Buffer.concat([buf, chunk]);
