@@ -363,13 +363,10 @@ function flushJobWake() {
   if (items.length === 0) return;
 
   if (isStreaming) {
-    // The loop will inject these at the top of its next iteration.
-    for (const it of items) {
-      const entry = { text: it.text, displayText: it.text };
-      queuedMessages.push(entry);
-      addQueuedMsg(entry);
-    }
-    updateButtonVisibility();
+    // The loop will inject these at the top of its next iteration. No bubble:
+    // this is not something the user said, and addQueuedMsg would leave a
+    // second user message on top of the one the injection logs.
+    for (const it of items) queuedMessages.push({ text: it.text, silent: true });
     return;
   }
 

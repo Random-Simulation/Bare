@@ -379,8 +379,10 @@ export async function send({ history, queuedMessages, chat, prompt, stopBtn, tex
           const userMsg = { role: 'user', content: msg.text };
           if (msg.images && msg.images.length > 0) userMsg.images = msg.images;
           history.push(userMsg);
-          const queuedDisplay = msg.displayText || msg.text;
-          logUserMessage(queuedDisplay, msg.text);
+          // silent: a background job's result. The model needs it in history,
+          // but it is not something the user typed, so it gets no bubble —
+          // logging it here would also duplicate the queued one.
+          if (!msg.silent) logUserMessage(msg.displayText || msg.text, msg.text);
         }
       }
       queuedMessages.length = 0;

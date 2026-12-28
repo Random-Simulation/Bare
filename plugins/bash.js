@@ -129,6 +129,7 @@ module.exports = {
 			description: "Run a shell command; blocks until it exits. 3s default timeout — for fast inspection (dir, findstr, git status), not for work. " +
 				"If it may run longer, use proc instead. Pass timeout (seconds) only when you know the duration. " +
 				"Windows: single-line runs cmd.exe (dir, findstr, %VAR%, 2>nul); for multi-line programs write the code to a file first. " +
+				"Never write `2>&1` — the `&` splits the line and everything after it is dropped. Use `2>nul`, or no redirect. " +
 				"To open a browser use `start chrome <url>` — a bare `start <url>` opens Edge, the Windows default, which pops its own " +
 				"dialogs over the page. " +
 				"Returns combined stdout+stderr.",
