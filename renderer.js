@@ -360,11 +360,27 @@ const JOB_WAKE_MS = 500;
 const _jobWake = { timer: null, items: [] };
 
 /**
- * Show a finished job as a tool result, not a user message. It is not
- * something the user said, so a user bubble is the wrong shape — this is the
- * same block a proc tool call would have produced.
+ * Show a finished job. A background job outlives the call that started it,
+ * and that call already made its own block, so reuse it: one job, one card.
+ * Appending unconditionally is what put two "Proc" elements in the chat for a
+ * single proc. Only when there is no block to reuse — quiet mode stores none
+ * — does this fall back to making one.
  */
 function renderJobBlock(item) {
+  const existing = item.id ? chat.querySelector(`[data-proc-job="${item.id}"]`) : null;
+  if (existing) {
+    existing.classList.remove('pulsing');
+    const blk = existing.__block;
+    const summary = blk?.summary || existing.querySelector('summary');
+    const code = blk?.code || existing.querySelector('code');
+    if (summary) summary.textContent = item.label;
+    if (code) code.textContent = item.tail || '(no output)';
+    // Keep the lazy-toggle closure's copy in step, or expanding reverts it.
+    if (blk) blk._rawContent = item.tail || '';
+    scrollToBottom();
+    return;
+  }
+
   const block = createGenericToolBlock('proc', item.label);
   block.code.textContent = item.tail || '(no output)';
   block._rawContent = item.tail || '';
@@ -403,6 +419,7 @@ if (window.electron && window.electron.on) {
       ? `\n--- output (last ${msg.tail.length} chars) ---\n${msg.tail}`
       : '';
     _jobWake.items.push({
+      id: msg.id,
       text: `[background job ${msg.id} ${state}] ${msg.cmd || ''}\nlog: ${msg.log || ''}${body}`,
       label: `proc · background job ${msg.id} · ${state}`,
       tail: msg.tail || '',

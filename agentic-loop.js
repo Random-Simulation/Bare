@@ -366,6 +366,27 @@ export async function send({ history, queuedMessages, chat, prompt, stopBtn, tex
     scrollToBottom();
   }
 
+  /* Drop the live tool blocks whose call never finished.
+   *
+   * A block is appended to the chat the moment its args start streaming, but
+   * the tool only runs after the stream ends. Every exit path in the catch
+   * below therefore leaves the block behind: the steering interrupt and the
+   * crash retry both re-issue the call on the next iteration, so the same
+   * tool rendered twice — two "Proc" cards for one call. Stop left one
+   * pulsing forever, since nothing would ever complete it.
+   *
+   * Safe to call unconditionally from `finally`: the success path empties
+   * this map at the end of the execute block, so completed blocks are never
+   * touched, and a turn with no tool calls has an empty map anyway. Quiet
+   * mode stores no block, which the optional chain skips. */
+  function removeIncompleteToolBlocks(toolUIBlocks) {
+    for (const ui of toolUIBlocks.values()) {
+      const el = ui?.block?.details || ui?.block?.el;
+      try { el?.remove(); } catch { /* already detached */ }
+    }
+    toolUIBlocks.clear();
+  }
+
   // Stop ends the turn, full stop. A cancel that lands mid-tool-phase clears
   // isStreaming and this condition ends the loop on the next check — the tool
   // result has already been pushed to history above, so nothing is lost and
@@ -1011,6 +1032,8 @@ export async function send({ history, queuedMessages, chat, prompt, stopBtn, tex
       break;
 
     } finally {
+      // No-op on the success path — the execute block already cleared this.
+      removeIncompleteToolBlocks(toolUIBlocks);
       try { window.resumeContextBar(); } catch (e) { console.warn('resumeContextBar error:', e); }
     }
   }

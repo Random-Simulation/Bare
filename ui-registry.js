@@ -149,6 +149,26 @@ export const GENERIC_HANDLER = {
 	}
 };
 
+/* -- proc --
+ * A background job outlives the call that started it, so its exit arrives as
+ * a proc:finished event long after this block has completed. Without a handle
+ * back to the block the wake has nowhere to put the output and appends a
+ * second card — one proc, two elements in the chat. Stamping the job id on
+ * the element is what lets renderJobBlock find this block and update it in
+ * place. __block rides along because the lazy-toggle closure owns _rawContent;
+ * writing the text without it would be reverted on the next expand. */
+UIRegistry.set('proc', {
+	create: GENERIC_HANDLER.create,
+	update: GENERIC_HANDLER.update,
+	complete: (uiBlock, result, tc) => {
+		GENERIC_HANDLER.complete(uiBlock, result, tc);
+		const el = uiBlock?.block?.details || uiBlock?.block?.el;
+		const id = /(?:started )?(p\d+)/.exec(String(result ?? ''))?.[1];
+		if (el && id) { el.dataset.procJob = id; el.__block = uiBlock.block; }
+	},
+	completeError: GENERIC_HANDLER.completeError,
+});
+
 /* -- screen --
  * The result is a base64 marker. Logging or rendering it verbatim would put
  * a few hundred kilobytes into the event log and the chat block, so both see

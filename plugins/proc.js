@@ -36,8 +36,10 @@ const LOG_DIR = path.join(os.tmpdir(), 'bare-proc');
 const MAX_READ = 20000;      // chars per read; the rest stays in the file
 const MAX_JOBS = 32;         // oldest finished job is evicted past this
 const POLL_MS = 250;
-// Hard ceiling on `wait`. Nothing in Bare blocks a turn for longer than this,
-// so a long job is started and left to report back rather than waited on —
+// Hard ceiling on any blocking wait. Nothing in Bare blocks a turn for longer
+// than this. `start` honours it too: it waits inline up to 10s and only falls
+// back to background when the job is still going, so a fast command costs no
+// extra turn and a slow one costs at most 10s before the wake takes over —
 // see the proc:finished event emitted from `start`.
 const MAX_WAIT_S = 10;
 // How much of the log rides along with a finished job. The event otherwise
@@ -76,7 +78,14 @@ function ensureDir() {
 }
 
 const jobs = new Map();   // id -> { proc, log, cmd, cursor, started, done }
-let seq = 0;
+// Seeded, not zero. `seq` lives in this module, and both hosts drop it from
+// require.cache whenever the Plugins dir changes (plugin-loader.js and
+// executor.cjs both clear the cache and re-require), so a reload used to
+// restart the counter at p1 while the previous p1 was still running. Two
+// live jobs then shared an id and the same log path, and the UI showed two
+// blocks labelled with the same job. A random base keeps ids unique across
+// reloads and hosts while staying in the p<N> shape the agent echoes back.
+let seq = Math.floor(Math.random() * 1e6);
 
 /** Drop the oldest FINISHED job when the registry grows past MAX_JOBS.
  *  Running jobs are never evicted — losing one silently is worse than a
@@ -109,8 +118,11 @@ module.exports = {
 		function: {
 			name: 'proc',
 			description:
-				'Run a command in the background; start returns immediately. ' +
-				'Use for anything long-running (dev servers, builds, tests, installs) — bash blocks for only 3s. ' +
+				'Run a command and get its output. start waits up to 10s and returns the result inline, ' +
+				'so use it for anything bash would cut short (3s cap). ' +
+				'For a job you expect to outlast 10s — builds, installs, dev servers, test suites — pass ' +
+				'background:true: start returns at once and you are woken with its output when it exits, ' +
+				'even if you end your turn. Start it and do other work in the same turn; never poll it. ' +
 				'wait blocks until pattern appears rather than polling. ' +
 				'read returns only output produced since the last read.',
 			parameters: {
@@ -123,6 +135,10 @@ module.exports = {
 					},
 					id: { type: 'string', description: 'Job id from start (required for read/wait/kill)' },
 					command: { type: 'string', description: 'Command to run (start only)' },
+					background: {
+						type: 'boolean',
+						description: 'start only: true when the job will outlast 10s — returns at once and wakes you on exit. Default false: waits up to 10s and returns the output inline.',
+					},
 					pattern: {
 						type: 'string',
 						description: 'wait only: return as soon as this text appears in the output',
@@ -145,10 +161,16 @@ module.exports = {
 			const log = path.join(LOG_DIR, id + '.log');
 			try { fs.writeFileSync(log, ''); } catch (e) { return `[proc] cannot create log: ${e.message}`; }
 
-			// Only `start` returns immediately, so the job outlives this call and
-			// nothing else can report its exit. Hand the host an emitter now and
-			// fire it on close — that is what queues the result for a later turn.
+			// Who owns the result? Inline start owns it and returns the output
+			// itself; background start owns nothing, so the close handler emits and
+			// the host wakes the agent later. One flag, because the two owners must
+			// not both deliver: a job that exits at 200ms during an inline start
+			// would otherwise arrive twice — once as this call's result, once as a
+			// wake. `deliver` flips to false on handback if the inline wait
+			// overruns, at which point the close handler takes it back over.
 			const emit = (ctx && typeof ctx.emit === 'function') ? ctx.emit : null;
+			const inline = args.background !== true;
+			let deliver = inline;
 
 			const proc = cp.spawn(args.command, {
 				cwd: ctx.workDir,
@@ -168,15 +190,41 @@ module.exports = {
 			proc.stderr.on('data', (d) => tee(d.toString()));
 			proc.on('close', (code) => {
 				job.done = code;
-				if (emit) { try { emit({ event: 'proc:finished', id, code, cmd: args.command, log, tail: tailOf(log) }); } catch { /* host gone */ } }
+				if (!deliver && emit) { try { emit({ event: 'proc:finished', id, code, cmd: args.command, log, tail: tailOf(log) }); } catch { /* host gone */ } }
 			});
 			proc.on('error', (err) => {
 				tee('\n[proc] ' + err.message + '\n');
 				job.done = -1;
-				if (emit) { try { emit({ event: 'proc:finished', id, code: -1, cmd: args.command, log, tail: tailOf(log) }); } catch { /* host gone */ } }
+				if (!deliver && emit) { try { emit({ event: 'proc:finished', id, code: -1, cmd: args.command, log, tail: tailOf(log) }); } catch { /* host gone */ } }
 			});
 
-			return `[started ${id}] ${args.command}\nlog: ${log}`;
+			/* --- inline: finish inside this call if we can -------------- */
+			if (inline) {
+				const t0 = Date.now();
+				let seen = drain(job);
+				while (job.done === false && Date.now() - t0 < MAX_WAIT_S * 1000) {
+					if (ctx && ctx.signal && ctx.signal.aborted) { killTree(job.proc); return `[${id}] cancelled`; }
+					await new Promise((r) => setTimeout(r, POLL_MS));
+					seen += drain(job);
+				}
+				if (job.done !== false) {
+					// We owned it, and it finished: report the exit and the output.
+					return `[${id} exited ${job.done}]\n${seen || '(no output)'}`;
+				}
+				// Overran. Hand ownership to the close handler so the wake still
+				// fires — including if it exits in the window between here and then.
+				deliver = false;
+				if (job.done !== false) {
+					if (emit) { try { emit({ event: 'proc:finished', id, code: job.done, cmd: args.command, log, tail: tailOf(log) }); } catch { /* host gone */ } }
+					return `[${id} exited ${job.done}]\n${seen || '(no output)'}`;
+				}
+				return `[${id} still running after ${MAX_WAIT_S}s] ${args.command}\n` +
+					`${seen ? seen + '\n' : ''}log: ${log}\n` +
+					`Do other work now — you will be woken with the output when it exits. Do not poll it.`;
+			}
+
+			return `[started ${id}] ${args.command}\nlog: ${log}\n` +
+				`You will be woken with the output when it exits. Do other work now; do not poll it.`;
 		}
 
 		/* --- list needs no id, so it runs before the guard below ------- */
@@ -218,7 +266,11 @@ module.exports = {
 			// the job exited first — that is the answer the caller wanted.
 			const why = (args.pattern && out.includes(args.pattern)) ? `matched '${args.pattern}'`
 				: job.done !== false ? `exited ${job.done}`
-				: 'timeout';
+				: `still running after ${Math.round(lim / 1000)}s`;
+			if (job.done === false && !(args.pattern && out.includes(args.pattern))) {
+				return `[${args.id} ${why}] — not done yet. Do other work instead of waiting again; ` +
+					`you will be woken with the output when it exits.`;
+			}
 			return out ? `[${args.id} ${why}]\n${out}` : `[${args.id} ${why}] no output`;
 		}
 
