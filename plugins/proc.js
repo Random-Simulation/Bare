@@ -122,7 +122,8 @@ module.exports = {
 				'so use it for anything bash would cut short (3s cap). ' +
 				'For a job you expect to outlast 10s — builds, installs, dev servers, test suites — pass ' +
 				'background:true: start returns at once and you are woken with its output when it exits, ' +
-				'even if you end your turn. Start it and do other work in the same turn; never poll it. ' +
+				'even if you end your turn. Start it and do other work in the same turn, or end the turn ' +
+				'with finish_task — the wake restarts you. Never poll it. ' +
 				'wait blocks until pattern appears rather than polling. ' +
 				'read returns only output produced since the last read.',
 			parameters: {
@@ -220,11 +221,12 @@ module.exports = {
 				}
 				return `[${id} still running after ${MAX_WAIT_S}s] ${args.command}\n` +
 					`${seen ? seen + '\n' : ''}log: ${log}\n` +
-					`Do other work now — you will be woken with the output when it exits. Do not poll it.`;
+					`Do other work now, or end the turn with finish_task — the wake restarts you when it exits. Do not poll it.`;
 			}
 
 			return `[started ${id}] ${args.command}\nlog: ${log}\n` +
-				`You will be woken with the output when it exits. Do other work now; do not poll it.`;
+				`You will be woken with the output when it exits. Do other work now, or end the turn with ` +
+				`finish_task — the wake restarts you. Do not poll it.`;
 		}
 
 		/* --- list needs no id, so it runs before the guard below ------- */
@@ -268,8 +270,8 @@ module.exports = {
 				: job.done !== false ? `exited ${job.done}`
 				: `still running after ${Math.round(lim / 1000)}s`;
 			if (job.done === false && !(args.pattern && out.includes(args.pattern))) {
-				return `[${args.id} ${why}] — not done yet. Do other work instead of waiting again; ` +
-					`you will be woken with the output when it exits.`;
+				return `[${args.id} ${why}] — not done yet. Do other work, or end the turn with finish_task; ` +
+					`the wake restarts you when it exits. Do not wait again.`;
 			}
 			return out ? `[${args.id} ${why}]\n${out}` : `[${args.id} ${why}] no output`;
 		}
